@@ -17,7 +17,16 @@ an SLH-DSA-SHA2-128s key (48 bytes of output: SK.seed, SK.prf, PK.seed; FIPS 205
 Their public keys and the pq2 address are computed here too, by a plain implementation of the two key
 generations (FIPS 204 Algorithm 6, FIPS 205 Algorithm 18) and of the P2MR tree, so that the vectors do not
 come from the code they test.
+
+With --version 2, print derivation-v2.json: HKDF-SHA512 with the v2 salt splits the BIP-39
+seed into ec_root and pq_root, using length-prefixed wallet/version/network/root infos.
+HMAC-SHA256 labels name algorithm, template, decimal chain/index; Schnorr uses a separate
+output witness s and rejection sampling under the fixed rescue statement key. ML-DSA uses
+xi and SLH-DSA the first 48 bytes of two HMAC blocks. Plain secp256k1 multiplication gives
+x-only keys. This implementation reads no code or vectors. Version 1 remains the default,
+opens existing addresses, and the app does not use version 2 yet.
 """
+import argparse
 import hashlib
 import hmac
 import json
@@ -292,5 +301,107 @@ def main():
     }, indent=1))
 
 
+# ---- Version 2: independent roots and per-output keys ----
+
+V2_SALT = b"ark0-wallet key derivation v2"
+V2_LABELS = {
+    "ec_root": "ark0-wallet v2 ec root",
+    "pq_root": "ark0-wallet v2 pq root",
+    "key": "ark0-wallet v2 <algorithm> <template> <chain>/<index>",
+    "schnorr_key": "ark0-wallet v2 schnorr key",
+}
+V2_TEMPLATES = [("c0-pq2", ["mldsa44", "slhdsa128s"]),
+                ("e2-pq2", ["mldsa44", "slhdsa128s"]),
+                ("e4-hybrid3", ["schnorr", "mldsa44", "slhdsa128s"])]
+V2_POSITIONS = [(0, 0), (0, 1), (1, 0), (1, 2147483647)]
+FIELD = 2**256 - 2**32 - 977
+GENERATOR = (0x79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798,
+             0x483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8)
+
+
+def point_add(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a[0] == b[0] and (a[1] + b[1]) % FIELD == 0:
+        return None
+    if a == b:
+        slope = 3 * a[0]**2 * pow(2 * a[1], FIELD - 2, FIELD) % FIELD
+    else:
+        slope = (b[1] - a[1]) * pow(b[0] - a[0], FIELD - 2, FIELD) % FIELD
+    x = (slope**2 - a[0] - b[0]) % FIELD
+    return x, (slope * (a[0] - x) - a[1]) % FIELD
+
+
+def xonly(secret):
+    scalar = int.from_bytes(secret, "big")
+    result, point = None, GENERATOR
+    while scalar:
+        if scalar & 1:
+            result = point_add(result, point)
+        point = point_add(point, point)
+        scalar >>= 1
+    return result[0].to_bytes(32, "big")
+
+
+def v2_mac(key, message):
+    return hmac.new(key, message, hashlib.sha256).digest()
+
+
+def v2_outputs(ec_root, pq_root):
+    outputs = []
+    for template, algorithms in V2_TEMPLATES:
+        for chain, index in V2_POSITIONS:
+            row = {"template": template, "chain": chain, "index": index}
+            for algorithm in algorithms:
+                label = f"ark0-wallet v2 {algorithm} {template} {chain}/{index}"
+                root = ec_root if algorithm == "schnorr" else pq_root
+                first = v2_mac(label.encode("ascii"), root + b"\x00")
+                key_row = {"label": label}
+                if algorithm == "schnorr":
+                    for attempt in range(256):
+                        secret = v2_mac(V2_LABELS["schnorr_key"].encode("ascii"), first + bytes([attempt]))
+                        if 0 < int.from_bytes(secret, "big") < CURVE_ORDER:
+                            break
+                    else:
+                        raise ValueError("no Schnorr key after 256 attempts")
+                    key_row.update(s=first.hex(), attempt=attempt, secret_key=secret.hex(), xonly=xonly(secret).hex())
+                elif algorithm == "mldsa44":
+                    key_row.update(xi=first.hex(), public_key_sha256=hashlib.sha256(mldsa44_public_key(first)).hexdigest())
+                else:
+                    seed48 = (first + v2_mac(label.encode("ascii"), root + b"\x01"))[:48]
+                    key_row.update(seed48=seed48.hex(), public_key=slhdsa128s_public_key(seed48).hex())
+                row[algorithm] = key_row
+            outputs.append(row)
+    return outputs
+
+
+def main_v2():
+    network = hashlib.sha256(bytes.fromhex(CHALLENGE)).digest()
+    ec_info = info([b"ark0-wallet", b"v2", network, b"ec root"])
+    pq_info = info([b"ark0-wallet", b"v2", network, b"pq root"])
+    wallets = []
+    for byte, phrase in WALLETS:
+        seed = hashlib.pbkdf2_hmac("sha512", phrase.encode("ascii"), b"mnemonic", 2048, 64)
+        prk = hmac.new(V2_SALT, seed, hashlib.sha512).digest()
+        ec_root = hkdf_sha512(seed, V2_SALT, ec_info, 32)
+        pq_root = hkdf_sha512(seed, V2_SALT, pq_info, 32)
+        wallets.append({"entropy": byte * 32, "phrase": phrase, "bip39_seed": seed.hex(), "prk": prk.hex(),
+                        "ec_root_info": ec_info.hex(), "pq_root_info": pq_info.hex(),
+                        "ec_root": ec_root.hex(), "pq_root": pq_root.hex(), "outputs": v2_outputs(ec_root, pq_root)})
+    ec_root, pq_root = bytes(range(32)), bytes(range(32, 64))
+    print(json.dumps({"generator": "tools/derivation/derive.py", "derivation": 2, "salt": V2_SALT.decode("ascii"),
+                      "signet_challenge": CHALLENGE, "network_id": network.hex(), "labels": V2_LABELS,
+                      "wallets": wallets, "common": {"ec_root": ec_root.hex(), "pq_root": pq_root.hex(),
+                                                     "outputs": v2_outputs(ec_root, pq_root)}}, indent=1))
+
+
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", type=int, choices=(1, 2), default=1)
+    args = parser.parse_args()
+    if args.version == 2:
+        main_v2()
+    else:
+        main()

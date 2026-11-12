@@ -179,6 +179,22 @@ pub fn run() -> Report {
         },
     }
 
+    // Version 2 common roots, e4-hybrid3 0/0, from web-wallet-v2-vectors.json.
+    let roots = crate::keys_v2::Roots::from_parts(
+        zeroize::Zeroizing::new(core::array::from_fn(|i| i as u8)),
+        zeroize::Zeroizing::new(core::array::from_fn(|i| (i + 32) as u8)),
+    );
+    let v2_ok = crate::keys_v2::Position::new(crate::keys_v2::Template::E4Hybrid3, 0, 0).is_ok_and(|p| {
+        match (crate::keys_v2::schnorr(&roots, p), crate::keys_v2::mldsa44(&roots, p)) {
+            (Ok(ec), Ok(pq)) => {
+                hex::encode(&ec.s[..]) == "8dcce5af7fa01e4917400ee17df8cc8440cc6a1e9e895aaf640c3f051776bd62"
+                    && ec.xonly().to_string() == "4e022b8644e409a1d06a0991f2833ef48043404c554875eb01cd1759bbf583a2"
+                    && sha256_hex(&pq.public[..]) == "288e0cc2e281bac9fc7ead5d2b1979ac7f127827482fbd77af6e899d70136fbb"
+            }
+            _ => false,
+        }
+    });
+    check(&mut checks, "derivation_v2_common", v2_ok, "s, x-only key and ML-DSA public key match the web vectors");
     // --- the operating system's random generator, as mldsa-native sees it ---
     let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
     let ra = mldsa::pqw_randombytes(a.as_mut_ptr(), a.len());

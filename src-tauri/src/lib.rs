@@ -3,6 +3,7 @@ mod app;
 mod chain;
 mod confirm;
 mod keys;
+mod keys_v2;
 mod mldsa;
 mod net;
 mod p2mr;
