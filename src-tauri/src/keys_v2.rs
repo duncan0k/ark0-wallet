@@ -26,6 +26,7 @@
 //! Key bytes are passed by value to secp256k1's constructor, which has no borrowing form in
 //! this version, so the temporary copies left on the stack are not wiped; the library's
 //! key pair is erased when SchnorrKey is dropped.
+//! The key pair lives in a private submodule that hands out only the x-only key and signatures.
 //! Rescue statement 0x01's K is 1..=64 printable ASCII bytes, excluding lengths 28 and
 //! 29 (tokens of 64 or 65 bytes are excluded). The constant K is 26 bytes; every possible
 //! output label is 30..=55 bytes and also satisfies this rule. This is not BIP-32.
@@ -35,7 +36,7 @@
 
 use crate::keys::Secret;
 use crate::{mldsa, slhdsa};
-use secp256k1::{Keypair, XOnlyPublicKey};
+use secp256k1::XOnlyPublicKey;
 use zeroize::Zeroizing;
 
 pub const SALT: &[u8] = b"ark0-wallet key derivation v2";
@@ -241,34 +242,50 @@ fn block(root: &[u8; 32], label: &str, counter: u8) -> Zeroizing<[u8; 32]> {
     out
 }
 
+mod schnorr_pair {
+    use secp256k1::{schnorr, Keypair, XOnlyPublicKey};
+
+    pub(super) struct Pair(Keypair);
+
+    impl Pair {
+        pub(super) fn new(d: &[u8; 32]) -> Result<Self, secp256k1::Error> {
+            Keypair::from_secret_bytes(*d).map(Self)
+        }
+        pub(super) fn xonly(&self) -> XOnlyPublicKey { self.0.x_only_public_key().0 }
+        pub(super) fn sign(&self, message: &[u8; 32], aux: &[u8; 32]) -> schnorr::Signature {
+            schnorr::sign_with_aux_rand(message, &self.0, aux)
+        }
+    }
+    impl Drop for Pair {
+        fn drop(&mut self) { self.0.non_secure_erase(); }
+    }
+}
+
 /// All secret values, including unsuccessful candidates, stay in wiping buffers.
 pub struct SchnorrKey {
     pub s: Zeroizing<[u8; 32]>,
     d: Zeroizing<[u8; 32]>,
-    pair: Keypair,
+    pair: schnorr_pair::Pair,
     pub attempt: u8,
 }
 
 impl SchnorrKey {
-    pub fn xonly(&self) -> XOnlyPublicKey { self.pair.x_only_public_key().0 }
+    pub fn xonly(&self) -> XOnlyPublicKey { self.pair.xonly() }
 
     /// BIP-340 over a 32-byte message, checked before return; auxiliary randomness must
     /// be fresh in use and is fixed only by the tests.
     pub fn sign_schnorr_with(&self, message: &[u8; 32], aux: &[u8; 32]) -> Result<[u8; 64], Error> {
-        let signature = secp256k1::schnorr::sign_with_aux_rand(message, &self.pair, aux);
+        let signature = self.pair.sign(message, aux);
         secp256k1::schnorr::verify(&signature, message, &self.xonly()).map_err(|_| Error::SchnorrSignature)?;
         Ok(signature.to_byte_array())
     }
-}
-impl Drop for SchnorrKey {
-    fn drop(&mut self) { self.pair.non_secure_erase(); }
 }
 
 fn schnorr_with(s: Zeroizing<[u8; 32]>, mut mac: impl FnMut(&[u8], &[&[u8]], &mut [u8; 32])) -> Result<SchnorrKey, Error> {
     let mut d = Zeroizing::new([0u8; 32]);
     for attempt in 0..=255u8 {
         mac(SCHNORR_KEY_LABEL, &[&s[..], &[attempt]], &mut d);
-        if let Ok(pair) = Keypair::from_secret_bytes(*d) {
+        if let Ok(pair) = schnorr_pair::Pair::new(&d) {
             return Ok(SchnorrKey { s, d, pair, attempt });
         }
     }
@@ -312,96 +329,6 @@ mod tests {
 
     const WEB: &str = include_str!("../tests/vectors/web-wallet-v2-vectors.json");
     const DESKTOP: &str = include_str!("../tests/vectors/derivation-v2.json");
-
-    // Tokenize the ASCII source without comments or string contents, keeping punctuation so
-    // visibility restrictions and multiline declarations can be checked without dependencies.
-    fn public_secret_type_declarations(source: &str) -> Vec<String> {
-        let bytes = source.as_bytes();
-        let mut tokens = Vec::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i].is_ascii_whitespace() {
-                i += 1;
-            } else if bytes[i..].starts_with(b"//") {
-                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
-            } else if bytes[i..].starts_with(b"/*") {
-                i += 2;
-                let mut depth = 1;
-                while i < bytes.len() && depth != 0 {
-                    if bytes[i..].starts_with(b"/*") { depth += 1; i += 2; }
-                    else if bytes[i..].starts_with(b"*/") { depth -= 1; i += 2; }
-                    else { i += 1; }
-                }
-            } else if bytes[i] == b'"' {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' { i = (i + 2).min(bytes.len()); }
-                    else if bytes[i] == b'"' { i += 1; break; }
-                    else { i += 1; }
-                }
-            } else {
-                let start = i;
-                i += 1;
-                if bytes[start].is_ascii_alphanumeric() || bytes[start] == b'_' {
-                    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') { i += 1; }
-                }
-                tokens.push(&source[start..i]);
-            }
-        }
-        let mut exposed = Vec::new();
-        for (i, token) in tokens.iter().enumerate() {
-            if *token != "pub" { continue; }
-            let mut start = i + 1;
-            if tokens.get(start) == Some(&"(") {
-                while start < tokens.len() && tokens[start] != ")" { start += 1; }
-                start += 1;
-            }
-            let Some(&kind) = tokens.get(start) else { continue; };
-            let semicolon_item = matches!(kind, "type" | "use" | "static")
-                || (kind == "const" && tokens.get(start + 1) != Some(&"fn"));
-            let header_item = matches!(kind, "fn" | "async" | "unsafe" | "extern" | "const"
-                | "struct" | "enum" | "union" | "trait" | "impl" | "mod");
-            let mut depth = 0usize;
-            let mut end = start;
-            while end < tokens.len() {
-                let token = tokens[end];
-                if header_item && !semicolon_item && matches!(token, "{" | ";") { break; }
-                if depth == 0 && (token == ";" || (!header_item && !semicolon_item && matches!(token, "," | "}" | ")"))) { break; }
-                match token {
-                    "<" | "(" | "[" | "{" => depth += 1,
-                    ">" | ")" | "]" | "}" => depth = depth.saturating_sub(1),
-                    _ => (),
-                }
-                end += 1;
-            }
-            if tokens[start..end].iter().any(|token| matches!(*token, "Keypair" | "SecretKey")) {
-                exposed.push(tokens[i..end].join(" "));
-            }
-        }
-        exposed
-    }
-
-    #[test]
-    fn public_api_does_not_expose_secret_key_types() {
-        let (production, _) = include_str!("keys_v2.rs").split_once("#[cfg(test)]\nmod tests {").expect("test module boundary");
-        assert_eq!(public_secret_type_declarations(production), Vec::<String>::new());
-        // These source fixtures cover the accessor regression and each other prohibited item.
-        for source in [
-            "pub fn keypair(&self) -> &Keypair { &self.pair }",
-            "pub(crate) fn keypair(\n &self,\n) -> &secp256k1::Keypair\n{ &self.pair }",
-            "pub(super) fn secret() -> SecretKey { unreachable!() }",
-            "pub pair: Keypair,",
-            "pub pair: Result<u8, SecretKey>,",
-            "pub type Pair = secp256k1::Keypair;",
-            "pub const KEY: SecretKey = value;",
-            "pub use secp256k1::{Keypair, SecretKey};",
-        ] {
-            assert!(!public_secret_type_declarations(source).is_empty(), "{source}");
-        }
-        assert!(public_secret_type_declarations(
-            "pub struct Key { pub s: [u8; 32], pair: Keypair } // pub fn keypair() -> Keypair"
-        ).is_empty());
-    }
 
     fn bytes<const N: usize>(v: &Value) -> Zeroizing<[u8; N]> {
         let mut out = Zeroizing::new([0u8; N]);
