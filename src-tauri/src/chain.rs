@@ -84,6 +84,19 @@ pub const PQBLOCK_KEY: &str = concat!(
     "fc8974a6e31d3270043e779b5e3bdabd40f01cfc0f7438937d505a2897cdf0dc",
 );
 
+/// TO FILL before a release build: N, the ML-DSA-44 public key (1,312 bytes, lowercase hex),
+/// given by the network's operators.
+pub const PQBLOCK_NEXT_KEY: &str = "";
+/// TO FILL with it: the SHA-256 the operators give with the key, to catch a copying error.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const PQBLOCK_NEXT_KEY_SHA256: &str = "";
+
+#[cfg(all(not(debug_assertions), not(feature = "privnet")))]
+const _: () = assert!(
+    PQBLOCK_NEXT_KEY.len() == 2 * crate::mldsa::PUBLIC_KEY_LEN,
+    "PQBLOCK_NEXT_KEY must be filled before a release build",
+);
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Tripwire {
     pub outpoint: String,

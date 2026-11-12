@@ -2,7 +2,7 @@
 //! (`RELEASE`). A build with the `privnet` feature, for tests on a private network only, reads them once
 //! at startup from the JSON file that `ARK0_PRIVNET_CONFIG` names, and keeps its files under an app
 //! identifier of its own: it never opens or writes a release wallet's files.
-use crate::chain::{H4T, MLDSA44_HEIGHT, P2MR_HEIGHT, PQBLOCK_HEIGHT, PQBLOCK_KEY, SLHDSA128S_HEIGHT, TRIPWIRE_HEIGHT};
+use crate::chain::{H4T, MLDSA44_HEIGHT, P2MR_HEIGHT, PQBLOCK_HEIGHT, PQBLOCK_KEY, PQBLOCK_NEXT_KEY, SLHDSA128S_HEIGHT, TRIPWIRE_HEIGHT};
 use crate::keys::ARK0_CHALLENGE;
 
 /// The parameters of a network: its signet challenge, the two API bases, the buried heights, the lattice
@@ -20,6 +20,7 @@ pub struct Network {
     pub lattice_tripwires: &'static [&'static str],
     pub pqblock_height: u32,
     pub pqblock_key: &'static str,
+    pub pqblock_next_key: Option<&'static str>,
 }
 
 /// Ark-0's three lattice tripwires, outputs 0, 1 and 2 of `LATTICE_TRIPWIRE_TXID` (a test checks it).
@@ -41,6 +42,7 @@ pub const RELEASE: Network = Network {
     lattice_tripwires: &ARK0_LATTICE,
     pqblock_height: PQBLOCK_HEIGHT,
     pqblock_key: PQBLOCK_KEY,
+    pqblock_next_key: if PQBLOCK_NEXT_KEY.is_empty() { None } else { Some(PQBLOCK_NEXT_KEY) },
 };
 
 /// The network of this build: Ark-0 unless the `privnet` feature is on.
@@ -80,7 +82,8 @@ pub mod privnet {
     /// Reads the file `ARK0_PRIVNET_CONFIG` names, once. The file:
     /// {"api_bases": [a, b], "signet_challenge": hex, "heights": {"p2mr", "mldsa44", "tripwire",
     /// "slhdsa128s", "p2mr_lattice_tripwire"}, "lattice_tripwires": ["txid:vout", ...],
-    /// "pqblock": {"height", "key": hex or null}}. A base is https://, or http:// to 127.0.0.1.
+    /// "pqblock": {"height", "key": hex or null, "next_key": optional hex or null}}.
+    /// Keys are lowercase hex of 1,312 bytes. A base is https://, or http:// to 127.0.0.1.
     pub fn load() -> Result<&'static Network, String> {
         if let Some(n) = LOADED.get() {
             return Ok(n);
@@ -113,7 +116,7 @@ pub mod privnet {
         Ok(leak(s))
     }
 
-    pub(super) fn parse(v: &Value) -> Result<Network, String> {
+    pub(crate) fn parse(v: &Value) -> Result<Network, String> {
         let bases = v.get("api_bases").and_then(Value::as_array).filter(|b| b.len() == 2).ok_or("api_bases: two bases")?;
         let heights = v.get("heights").ok_or("heights")?;
         let h = |name: &str| -> Result<u32, String> {
@@ -139,6 +142,10 @@ pub mod privnet {
             None | Some(Value::Null) => super::RELEASE.pqblock_key,
             key => hex_of(key, "pqblock.key", Some(crate::mldsa::PUBLIC_KEY_LEN))?,
         };
+        let pqblock_next_key = match pqblock.get("next_key") {
+            None | Some(Value::Null) => None,
+            key => Some(hex_of(key, "pqblock.next_key", Some(crate::mldsa::PUBLIC_KEY_LEN))?),
+        };
         let network = Network {
             challenge: hex_of(v.get("signet_challenge"), "signet_challenge", None)?,
             api_bases: [base(&bases[0])?, base(&bases[1])?],
@@ -150,6 +157,7 @@ pub mod privnet {
             lattice_tripwires: Box::leak(lattice.into_boxed_slice()),
             pqblock_height,
             pqblock_key,
+            pqblock_next_key,
         };
         if network.challenge == super::RELEASE.challenge {
             return Err("signet_challenge: Ark-0's; this build is for a private network".into());
@@ -160,6 +168,29 @@ pub mod privnet {
     #[cfg(test)]
     mod tests {
         use serde_json::json;
+
+        #[test]
+        fn optional_next_block_key_is_checked() {
+            let mut v = json!({
+                "api_bases": ["http://127.0.0.1:1", "http://127.0.0.1:2"],
+                "signet_challenge": "51",
+                "heights": {"p2mr": 1, "mldsa44": 2, "tripwire": 3, "slhdsa128s": 4, "p2mr_lattice_tripwire": 5},
+                "lattice_tripwires": [format!("{}:0", "ab".repeat(32))],
+                "pqblock": {"height": 20, "key": null}
+            });
+            assert_eq!(super::parse(&v).unwrap().pqblock_next_key, None);
+            v["pqblock"]["next_key"] = serde_json::Value::Null;
+            assert_eq!(super::parse(&v).unwrap().pqblock_next_key, None);
+            let valid = "ab".repeat(crate::mldsa::PUBLIC_KEY_LEN);
+            v["pqblock"]["next_key"] = json!(valid);
+            assert_eq!(super::parse(&v).unwrap().pqblock_next_key, Some(valid.as_str()));
+            for bad in ["ab".repeat(crate::mldsa::PUBLIC_KEY_LEN - 1), valid.to_uppercase(),
+                "gg".repeat(crate::mldsa::PUBLIC_KEY_LEN), String::new()]
+            {
+                v["pqblock"]["next_key"] = json!(bad);
+                assert!(super::parse(&v).unwrap_err().contains("pqblock.next_key"));
+            }
+        }
 
         #[test]
         fn before_a_file_is_read_a_unit_test_sees_ark0() {

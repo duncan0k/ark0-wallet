@@ -244,18 +244,34 @@ fn signature(script: &[u8]) -> Result<&[u8; mldsa::SIGNATURE_LEN], ProofError> {
     script[46..end].try_into().map_err(|_| ProofError::Commitment)
 }
 
-fn message(header: &[u8; 80], root: &[u8; 32]) -> [u8; 32] {
-    let challenge = Sha256::digest(hex::decode(crate::net::network().challenge).expect("pinned challenge"));
-    tagged_hash("SignetPQBlock", &[&challenge, &header[..36], root, &header[68..72]])
+struct Pinned {
+    challenge: [u8; 32],
+    height: u32,
+    keys: Vec<[u8; mldsa::PUBLIC_KEY_LEN]>,
 }
 
-/// Only this uses the deployed key; a test key cannot come in from an API or a caller.
+impl Pinned {
+    fn new(network: &crate::net::Network) -> Self {
+        Self {
+            challenge: Sha256::digest(hex::decode(network.challenge).expect("pinned challenge")).into(),
+            height: network.pqblock_height,
+            keys: std::iter::once(network.pqblock_key).chain(network.pqblock_next_key).map(|key| {
+                hex::decode(key).expect("pinned key").try_into().expect("ML-DSA-44 public key")
+            }).collect(),
+        }
+    }
+}
+
+fn message(header: &[u8; 80], root: &[u8; 32], pinned: &Pinned) -> [u8; 32] {
+    tagged_hash("SignetPQBlock", &[&pinned.challenge, &header[..36], root, &header[68..72]])
+}
+
+/// Only this uses the deployed network; test keys cannot come in from an API or a caller.
 pub fn verify(txid: &str, answer: &Value) -> Result<u32, ProofError> {
-    let key: [u8; mldsa::PUBLIC_KEY_LEN] = hex::decode(crate::net::network().pqblock_key).expect("pinned key").try_into().expect("ML-DSA-44 public key");
-    verify_with_key(txid, answer, &key)
+    verify_with(txid, answer, &Pinned::new(crate::net::network()))
 }
 
-fn verify_with_key(txid: &str, answer: &Value, key: &[u8; mldsa::PUBLIC_KEY_LEN]) -> Result<u32, ProofError> {
+fn verify_with(txid: &str, answer: &Value, pinned: &Pinned) -> Result<u32, ProofError> {
     if !crate::api::is_txid(txid) || answer.get("txid").and_then(Value::as_str) != Some(txid) {
         return Err(ProofError::Malformed);
     }
@@ -263,7 +279,7 @@ fn verify_with_key(txid: &str, answer: &Value, key: &[u8; mldsa::PUBLIC_KEY_LEN]
     tx.reverse();
     let height = number(answer.get("height"))?;
     let tip = number(answer.get("tip"))?;
-    if height < crate::net::network().pqblock_height {
+    if height < pinned.height {
         return Err(ProofError::BeforeActivation);
     }
     if tip < height {
@@ -302,7 +318,8 @@ fn verify_with_key(txid: &str, answer: &Value, key: &[u8; mldsa::PUBLIC_KEY_LEN]
         let cb = Coinbase::parse(&raw, expected)?;
         let sig = signature(cb.script)?;
         let stripped_root = merkle(hash256(&cb.stripped()), &siblings, 0).ok_or(ProofError::CoinbaseBranch)?;
-        if !mldsa::verify(sig, &message(&header, &stripped_root), CONTEXT, key) {
+        let msg = message(&header, &stripped_root, pinned);
+        if !pinned.keys.iter().any(|key| mldsa::verify(sig, &msg, CONTEXT, key)) {
             return Err(ProofError::Signature);
         }
         if i == 0 {
@@ -329,12 +346,20 @@ pub(crate) mod tests {
         KEY.get_or_init(|| mldsa::keypair_from_seed(&[42; 32]).unwrap())
     }
 
+    fn test_network(primary: &mldsa::KeyPair, next: Option<&mldsa::KeyPair>) -> crate::net::Network {
+        crate::net::Network {
+            pqblock_key: Box::leak(hex::encode(&primary.public[..]).into_boxed_str()),
+            pqblock_next_key: next.map(|key| &*Box::leak(hex::encode(&key.public[..]).into_boxed_str())),
+            ..crate::net::RELEASE
+        }
+    }
+
     fn check(answer: &Value) -> Result<u32, ProofError> {
         verify_synthetic(answer["txid"].as_str().unwrap(), answer)
     }
 
     pub(crate) fn verify_synthetic(txid: &str, answer: &Value) -> Result<u32, ProofError> {
-        verify_with_key(txid, answer, &key().public)
+        verify_with(txid, answer, &Pinned::new(&test_network(key(), None)))
     }
 
     fn tree(mut leaves: Vec<[u8; 32]>, mut index: usize) -> ([u8; 32], Vec<[u8; 32]>) {
@@ -410,6 +435,13 @@ pub(crate) mod tests {
     }
 
     fn synthetic_block(height: u32, prev: [u8; 32], script_sig: &[u8], others: &[[u8; 32]]) -> Value {
+        synthetic_block_with(height, prev, script_sig, others, key(), &Pinned::new(&crate::net::RELEASE))
+    }
+
+    fn synthetic_block_with(
+        height: u32, prev: [u8; 32], script_sig: &[u8], others: &[[u8; 32]],
+        signer: &mldsa::KeyPair, pinned: &Pinned,
+    ) -> Value {
         let script = commitment();
         let mut raw = coinbase(script_sig, &[script.clone()]);
         let mut header = [0u8; 80];
@@ -426,7 +458,7 @@ pub(crate) mod tests {
         stripped_script.extend_from_slice(PQ_HEADER);
         let stripped = coinbase(script_sig, &[stripped_script]);
         let root = merkle(hash256(&stripped), &cb_branch, 0).unwrap();
-        let sig = mldsa::sign_deterministic(&message(&header, &root), CONTEXT, &key().secret).unwrap();
+        let sig = mldsa::sign_deterministic(&message(&header, &root, pinned), CONTEXT, &signer.secret).unwrap();
         raw[offset..offset + sig.len()].copy_from_slice(&sig);
         leaves[0] = hash256(&raw);
         let (root, cb_branch) = tree(leaves.clone(), 0);
@@ -460,6 +492,67 @@ pub(crate) mod tests {
             blocks.push(block);
         }
         json!({"txid": display_hex(&others[1]), "height": PQBLOCK_HEIGHT, "tip": PQBLOCK_HEIGHT + count - 1, "blocks": blocks})
+    }
+
+    fn signed_chain(signers: &[&mldsa::KeyPair], pinned: &Pinned, others: &[[u8; 32]]) -> Value {
+        let mut blocks = Vec::new();
+        let mut prev = [0; 32];
+        let mut txid = String::new();
+        for (i, signer) in signers.iter().enumerate() {
+            let h = pinned.height + i as u32;
+            let mut block = synthetic_block_with(h, prev, &height_prefix(h), others, signer, pinned);
+            prev = hash256(&hex::decode(block["header"].as_str().unwrap()).unwrap());
+            if i == 0 {
+                txid = display_hex(&others.last().copied().unwrap_or_else(|| {
+                    hash256(&hex::decode(block["coinbase"].as_str().unwrap()).unwrap())
+                }));
+            } else {
+                block.as_object_mut().unwrap().remove("tx_index");
+                block.as_object_mut().unwrap().remove("tx_branch");
+            }
+            blocks.push(block);
+        }
+        json!({"txid": txid, "height": pinned.height,
+            "tip": pinned.height + signers.len() as u32 - 1, "blocks": blocks})
+    }
+
+    #[test]
+    fn either_pinned_key_can_sign_each_block() {
+        let a = key();
+        let b = mldsa::keypair_from_seed(&[43; 32]).unwrap();
+        let c = mldsa::keypair_from_seed(&[44; 32]).unwrap();
+        let only_a = Pinned::new(&test_network(a, None));
+        let both = Pinned::new(&test_network(a, Some(&b)));
+        let duplicate = Pinned::new(&test_network(a, Some(a)));
+        let others = [hash256(b"payment")];
+        for (signers, pinned, expected) in [
+            (vec![a; 6], &only_a, Ok(6)),
+            (vec![&b; 6], &only_a, Err(ProofError::Signature)),
+            (vec![&b; 6], &both, Ok(6)),
+            (vec![a, a, a, &b, &b, &b], &both, Ok(6)),
+            (vec![a, a, &c, &b, &b, &b], &both, Err(ProofError::Signature)),
+            (vec![a; 6], &duplicate, Ok(6)),
+        ] {
+            let answer = signed_chain(&signers, &both, &others);
+            assert_eq!(verify_with(answer["txid"].as_str().unwrap(), &answer, pinned), expected);
+        }
+    }
+
+    #[test]
+    fn next_deployment_key_and_readme_agree() {
+        use crate::chain::{PQBLOCK_NEXT_KEY, PQBLOCK_NEXT_KEY_SHA256};
+        if PQBLOCK_NEXT_KEY.is_empty() {
+            assert_eq!(crate::net::RELEASE.pqblock_next_key, None);
+        } else {
+            let bytes = hex::decode(PQBLOCK_NEXT_KEY).unwrap();
+            assert_eq!(bytes.len(), mldsa::PUBLIC_KEY_LEN);
+            assert_eq!(hex::encode(&bytes), PQBLOCK_NEXT_KEY);
+            assert_eq!(hex::encode(Sha256::digest(&bytes)), PQBLOCK_NEXT_KEY_SHA256);
+            assert_eq!(crate::net::RELEASE.pqblock_next_key, Some(PQBLOCK_NEXT_KEY));
+            let readme = include_str!("../../README.md");
+            assert!(readme.contains(PQBLOCK_NEXT_KEY_SHA256));
+            assert!(!readme.contains("<N_SHA256>"));
+        }
     }
 
     // A whole block's witnesses are no part of a txid: keep the other serialized bytes and build both real branches.
@@ -555,7 +648,7 @@ pub(crate) mod tests {
         let root = merkle(hash256(&cb.stripped()), &siblings, 0).unwrap();
         let sig = cb.script[46..46 + mldsa::SIGNATURE_LEN].try_into().unwrap();
         let key = hex::decode(PQBLOCK_KEY).unwrap().try_into().unwrap();
-        assert!(mldsa::verify(sig, &message(&header, &root), CONTEXT, &key));
+        assert!(mldsa::verify(sig, &message(&header, &root, &Pinned::new(&crate::net::RELEASE)), CONTEXT, &key));
         assert_eq!(signature(cb.script), Err(ProofError::Commitment));
         for (text, other_key) in [
             (include_str!("../tests/vectors/pqblock/m2_badblock_flipped.hex"), false),
@@ -576,8 +669,8 @@ pub(crate) mod tests {
             } else {
                 sig[95] ^= 1;
             }
-            assert!(mldsa::verify(&sig, &message(&header, &root), CONTEXT, &public));
-            assert!(!mldsa::verify(&sig, &message(&header, &root), b"P2MR/MLDSA44/EXP0", &public));
+            assert!(mldsa::verify(&sig, &message(&header, &root, &Pinned::new(&crate::net::RELEASE)), CONTEXT, &public));
+            assert!(!mldsa::verify(&sig, &message(&header, &root, &Pinned::new(&crate::net::RELEASE)), b"P2MR/MLDSA44/EXP0", &public));
         }
     }
 
@@ -886,7 +979,7 @@ pub(crate) mod tests {
         for field in ["txid", "height", "tip", "blocks"] {
             let mut a = good.clone();
             a.as_object_mut().unwrap().remove(field);
-            assert_eq!(verify_with_key(txid, &a, &key().public), Err(ProofError::Malformed), "{field}");
+            assert_eq!(verify_with(txid, &a, &Pinned::new(&test_network(key(), None))), Err(ProofError::Malformed), "{field}");
         }
         for field in ["height", "header", "coinbase", "coinbase_branch", "tx_index", "tx_branch"] {
             for replacement in [None, Some(Value::Null), Some(json!({}))] {
@@ -896,6 +989,141 @@ pub(crate) mod tests {
                 else { block.remove(field); }
                 assert_eq!(check(&a), Err(ProofError::Malformed), "{field}");
             }
+        }
+    }
+
+    #[cfg(all(test, feature = "privnet"))]
+    mod samples {
+        use super::*;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+
+        fn read_json(path: &Path) -> Value {
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        }
+
+        fn verify_answer(answer: &Value, network: &crate::net::Network) -> Result<u32, ProofError> {
+            verify_with(answer["txid"].as_str().unwrap(), answer, &Pinned::new(network))
+        }
+
+        fn sample_block(dir: &Path, height: u32, network: &crate::net::Network) -> Result<u32, ProofError> {
+            let text = fs::read_to_string(dir.join("blocks").join(format!("{height}.hex"))).unwrap();
+            assert!(text.ends_with('\n') && !text.ends_with("\n\n") && !text.contains('\r'));
+            verify_answer(&whole_block(&text, height, 0), network)
+        }
+
+        // One test line per copied sample; successful answers report their proven block count.
+        fn sample(name: &str, expected: Result<u32, ProofError>) {
+            sample_at(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/pqblock/privnet").join(name), expected);
+        }
+
+        fn sample_at(dir: &Path, expected: Result<u32, ProofError>) -> crate::net::Network {
+            let network = crate::net::privnet::parse(&read_json(&dir.join("privnet.json"))).unwrap();
+            let mut names: Vec<_> = fs::read_dir(dir.join("keys")).unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            assert_eq!(names, ["N.hex", "P.hex"]);
+            for (name, key) in [("P", network.pqblock_key), ("N", network.pqblock_next_key.expect("sample pins N"))] {
+                let text = fs::read_to_string(dir.join("keys").join(format!("{name}.hex"))).unwrap();
+                assert_eq!(text.len(), 2 * mldsa::PUBLIC_KEY_LEN);
+                assert_eq!(hex::encode(hex::decode(&text).unwrap()), text);
+                assert_eq!(text, key);
+            }
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_str().unwrap();
+                if name.starts_with("answer") && name.ends_with(".json") {
+                    if name != "answer.json" {
+                        let suffix = name.strip_prefix("answer-").unwrap().strip_suffix(".json").unwrap();
+                        assert_eq!(suffix.len(), 12);
+                        assert!(suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+                    }
+                    assert_eq!(verify_answer(&read_json(&path), &network), expected, "{}", path.display());
+                }
+            }
+            let mut count = 0;
+            for entry in fs::read_dir(dir.join("blocks")).unwrap() {
+                let path = entry.unwrap().path();
+                let height = path.file_stem().unwrap().to_str().unwrap().parse::<u32>().unwrap();
+                assert_eq!(path.extension().unwrap(), "hex");
+                assert_eq!(sample_block(dir, height, &network), expected.map(|_| 1), "{}", path.display());
+                count += 1;
+            }
+            assert!(count > 0, "sample has whole blocks");
+            network
+        }
+
+        struct TemporarySample(PathBuf);
+
+        impl TemporarySample {
+            fn new() -> Self {
+                let mut nonce = [0; 8];
+                getrandom::fill(&mut nonce).unwrap();
+                let path = std::env::temp_dir().join(format!("pqw-proof-sample-{}", hex::encode(nonce)));
+                fs::create_dir(&path).unwrap();
+                Self(path)
+            }
+        }
+
+        impl Drop for TemporarySample {
+            fn drop(&mut self) {
+                fs::remove_dir_all(&self.0).expect("remove temporary sample");
+            }
+        }
+
+        #[test]
+        fn synthetic_sample_uses_its_network_for_keys_height_and_challenge() {
+            let temp = TemporarySample::new();
+            let dir = &temp.0;
+            fs::create_dir(dir.join("keys")).unwrap();
+            fs::create_dir(dir.join("blocks")).unwrap();
+            let a = key();
+            let b = mldsa::keypair_from_seed(&[43; 32]).unwrap();
+            let network = crate::net::Network {
+                challenge: "51",
+                pqblock_height: 20,
+                ..test_network(a, Some(&b))
+            };
+            let config = json!({
+                "api_bases": ["http://127.0.0.1:1", "http://127.0.0.1:2"],
+                "signet_challenge": network.challenge,
+                "heights": {"p2mr": 1, "mldsa44": 2, "tripwire": 3, "slhdsa128s": 4, "p2mr_lattice_tripwire": 5},
+                "lattice_tripwires": [format!("{}:0", "ab".repeat(32))],
+                "pqblock": {"height": network.pqblock_height, "key": network.pqblock_key, "next_key": network.pqblock_next_key}
+            });
+            fs::write(dir.join("privnet.json"), serde_json::to_string(&config).unwrap()).unwrap();
+            fs::write(dir.join("keys/P.hex"), network.pqblock_key).unwrap();
+            fs::write(dir.join("keys/N.hex"), network.pqblock_next_key.unwrap()).unwrap();
+            // Coinbase-only whole blocks avoid treating synthetic leaf hashes as transactions.
+            let answer = signed_chain(&[a, a, a, &b, &b, &b], &Pinned::new(&network), &[]);
+            for block in answer["blocks"].as_array().unwrap() {
+                let mut raw = hex::decode(block["header"].as_str().unwrap()).unwrap();
+                compact_size(1, &mut raw);
+                raw.extend(hex::decode(block["coinbase"].as_str().unwrap()).unwrap());
+                let height = block["height"].as_u64().unwrap();
+                fs::write(dir.join("blocks").join(format!("{height}.hex")), format!("{}\n", hex::encode(raw))).unwrap();
+            }
+            fs::write(dir.join("answer.json"), serde_json::to_string(&answer).unwrap()).unwrap();
+            fs::write(dir.join("answer-012345abcdef.json"), serde_json::to_string(&answer).unwrap()).unwrap();
+            let parsed = sample_at(dir, Ok(6));
+            assert_eq!(sample_block(dir, 22, &parsed), Ok(1));
+            assert_eq!(sample_block(dir, 23, &parsed), Ok(1));
+            let only_n = crate::net::Network {
+                pqblock_key: parsed.pqblock_next_key.unwrap(), pqblock_next_key: None, ..parsed
+            };
+            assert_eq!(sample_block(dir, 22, &only_n), Err(ProofError::Signature));
+            let only_p = crate::net::Network { pqblock_next_key: None, ..parsed };
+            assert_eq!(sample_block(dir, 23, &only_p), Err(ProofError::Signature));
+            assert_eq!(verify_answer(&answer, &crate::net::RELEASE), Err(ProofError::BeforeActivation));
+            let wrong_challenge = crate::net::Network { challenge: crate::net::RELEASE.challenge, ..parsed };
+            assert_eq!(verify_answer(&answer, &wrong_challenge), Err(ProofError::Signature));
+
+            // Exercise the named-sample entry with an absolute temporary path too.
+            sample(dir.to_str().unwrap(), Ok(6));
+            // A pair or rejected-block sample has no payment answer.
+            fs::remove_file(dir.join("answer.json")).unwrap();
+            fs::remove_file(dir.join("answer-012345abcdef.json")).unwrap();
+            sample(dir.to_str().unwrap(), Ok(1));
         }
     }
 }
