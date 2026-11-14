@@ -1217,6 +1217,24 @@ pub(crate) mod tests {
             write_sample_block(&rejected, &block);
             sample(rejected.to_str().unwrap(), SampleKind::Rejected(ProofError::Signature));
 
+            // A pair signed only with N does not demonstrate a change from P.
+            let pair_n = dir.join("pair-both-n");
+            copy_sample_network(dir, &pair_n);
+            for height in [24, 25] {
+                fs::copy(dir.join("blocks").join(format!("{height}.hex")), pair_n.join("blocks").join(format!("{height}.hex"))).unwrap();
+            }
+            let error = sample_at(&pair_n, SampleKind::Pair).unwrap_err();
+            assert!(error.contains("lower block 24 with N alone"), "{error}");
+            assert!(error.contains("expected Err(Signature), got Ok(1)"), "{error}");
+
+            // A valid pinned-key block cannot satisfy an expected signature rejection.
+            let rejected_valid = dir.join("rejected-valid-block");
+            copy_sample_network(dir, &rejected_valid);
+            fs::copy(dir.join("blocks/22.hex"), rejected_valid.join("blocks/22.hex")).unwrap();
+            let error = sample_at(&rejected_valid, SampleKind::Rejected(ProofError::Signature)).unwrap_err();
+            assert!(error.contains("block 22 with P and N"), "{error}");
+            assert!(error.contains("expected Err(Signature), got Ok(1)"), "{error}");
+
             // A pair signed only with P does not demonstrate a change to N.
             let block = synthetic_block_with(23, [0; 32], &height_prefix(23), &[], a, &Pinned::new(&network));
             write_sample_block(&pair, &block);
