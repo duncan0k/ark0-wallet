@@ -998,59 +998,140 @@ pub(crate) mod tests {
         use std::fs;
         use std::path::{Path, PathBuf};
 
-        fn read_json(path: &Path) -> Value {
-            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        #[derive(Clone, Copy)]
+        enum SampleKind {
+            Payment(Result<u32, ProofError>),
+            Pair,
+            Rejected(ProofError),
+        }
+
+        fn read_json(path: &Path) -> Result<Value, String> {
+            let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+        }
+
+        fn entries(dir: &Path) -> Result<Vec<PathBuf>, String> {
+            fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?
+                .map(|entry| entry.map(|e| e.path()).map_err(|e| format!("{}: {e}", dir.display())))
+                .collect()
         }
 
         fn verify_answer(answer: &Value, network: &crate::net::Network) -> Result<u32, ProofError> {
-            verify_with(answer["txid"].as_str().unwrap(), answer, &Pinned::new(network))
+            let txid = answer["txid"].as_str().ok_or(ProofError::Malformed)?;
+            verify_with(txid, answer, &Pinned::new(network))
         }
 
-        fn sample_block(dir: &Path, height: u32, network: &crate::net::Network) -> Result<u32, ProofError> {
-            let text = fs::read_to_string(dir.join("blocks").join(format!("{height}.hex"))).unwrap();
-            assert!(text.ends_with('\n') && !text.ends_with("\n\n") && !text.contains('\r'));
-            verify_answer(&whole_block(&text, height, 0), network)
-        }
-
-        // One test line per copied sample; successful answers report their proven block count.
-        fn sample(name: &str, expected: Result<u32, ProofError>) {
-            sample_at(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/pqblock/privnet").join(name), expected);
-        }
-
-        fn sample_at(dir: &Path, expected: Result<u32, ProofError>) -> crate::net::Network {
-            let network = crate::net::privnet::parse(&read_json(&dir.join("privnet.json"))).unwrap();
-            let mut names: Vec<_> = fs::read_dir(dir.join("keys")).unwrap()
-                .map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
-            names.sort();
-            assert_eq!(names, ["N.hex", "P.hex"]);
-            for (name, key) in [("P", network.pqblock_key), ("N", network.pqblock_next_key.expect("sample pins N"))] {
-                let text = fs::read_to_string(dir.join("keys").join(format!("{name}.hex"))).unwrap();
-                assert_eq!(text.len(), 2 * mldsa::PUBLIC_KEY_LEN);
-                assert_eq!(hex::encode(hex::decode(&text).unwrap()), text);
-                assert_eq!(text, key);
+        fn sample_block(dir: &Path, height: u32) -> Result<Value, String> {
+            let path = dir.join("blocks").join(format!("{height}.hex"));
+            let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if !text.ends_with('\n') || text.ends_with("\n\n") || text.contains('\r')
+                || hex::decode(&text[..text.len() - 1]).is_err()
+            {
+                return Err(format!("{}: block must be hex with one trailing newline", path.display()));
             }
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                let name = path.file_name().unwrap().to_str().unwrap();
-                if name.starts_with("answer") && name.ends_with(".json") {
-                    if name != "answer.json" {
-                        let suffix = name.strip_prefix("answer-").unwrap().strip_suffix(".json").unwrap();
-                        assert_eq!(suffix.len(), 12);
-                        assert!(suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-                    }
-                    assert_eq!(verify_answer(&read_json(&path), &network), expected, "{}", path.display());
+            Ok(whole_block(&text, height, 0))
+        }
+
+        fn check_result(
+            what: &str, actual: Result<u32, ProofError>, expected: Result<u32, ProofError>,
+        ) -> Result<(), String> {
+            if actual != expected {
+                return Err(format!("{what}: expected {expected:?}, got {actual:?}"));
+            }
+            Ok(())
+        }
+
+        // One test line per copied sample; the kind specifies the directory's required evidence.
+        fn sample(name: &str, kind: SampleKind) -> crate::net::Network {
+            sample_at(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/pqblock/privnet").join(name), kind).unwrap()
+        }
+
+        fn sample_at(dir: &Path, kind: SampleKind) -> Result<crate::net::Network, String> {
+            let network = crate::net::privnet::parse(&read_json(&dir.join("privnet.json"))?)?;
+            let mut names = entries(&dir.join("keys"))?.into_iter()
+                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+            names.sort();
+            if names != ["N.hex", "P.hex"] {
+                return Err("keys/: expected only P.hex and N.hex".into());
+            }
+            let next_key = network.pqblock_next_key.ok_or("keys/N.hex: network must pin N")?;
+            for (name, key) in [("P", network.pqblock_key), ("N", next_key)] {
+                let path = dir.join("keys").join(format!("{name}.hex"));
+                let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let bytes = hex::decode(&text).map_err(|e| format!("{}: key is not hex: {e}", path.display()))?;
+                if bytes.len() != mldsa::PUBLIC_KEY_LEN || hex::encode(&bytes) != text {
+                    return Err(format!("{}: key must be 2,624 lowercase hex characters without a newline", path.display()));
+                }
+                if text != key {
+                    return Err(format!("{}: key differs from privnet.json", path.display()));
                 }
             }
-            let mut count = 0;
-            for entry in fs::read_dir(dir.join("blocks")).unwrap() {
-                let path = entry.unwrap().path();
-                let height = path.file_stem().unwrap().to_str().unwrap().parse::<u32>().unwrap();
-                assert_eq!(path.extension().unwrap(), "hex");
-                assert_eq!(sample_block(dir, height, &network), expected.map(|_| 1), "{}", path.display());
-                count += 1;
+            let mut answers = Vec::new();
+            for path in entries(dir)? {
+                let name = path.file_name().unwrap().to_string_lossy();
+                if name.starts_with("answer") && name.ends_with(".json") {
+                    if !matches!(kind, SampleKind::Payment(_)) {
+                        return Err(format!("{}: answer file is not allowed in a pair or rejected sample", path.display()));
+                    }
+                    if name != "answer.json" {
+                        let valid = name.strip_prefix("answer-").and_then(|s| s.strip_suffix(".json"))
+                            .is_some_and(|suffix| suffix.len() == 12
+                                && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+                        if !valid {
+                            return Err(format!("{}: expected answer-<12 lowercase hex>.json", path.display()));
+                        }
+                    }
+                    answers.push(path);
+                }
             }
-            assert!(count > 0, "sample has whole blocks");
-            network
+            if let SampleKind::Payment(expected) = kind {
+                if !answers.iter().any(|path| path.file_name().unwrap() == "answer.json") {
+                    return Err("payment sample: missing answer.json".into());
+                }
+                for path in answers {
+                    check_result(&path.display().to_string(), verify_answer(&read_json(&path)?, &network), expected)?;
+                }
+            }
+            let mut heights = Vec::new();
+            for path in entries(&dir.join("blocks"))? {
+                let height = path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u32>().ok())
+                    .ok_or_else(|| format!("{}: expected a block height", path.display()))?;
+                if path.file_name().unwrap() != format!("{height}.hex").as_str() {
+                    return Err(format!("{}: expected <height>.hex", path.display()));
+                }
+                heights.push(height);
+            }
+            heights.sort();
+            if matches!(kind, SampleKind::Pair) && heights.len() != 2 {
+                return Err(format!("pair sample: expected exactly two whole blocks, got {}", heights.len()));
+            }
+            if heights.is_empty() {
+                return Err("sample has no whole blocks".into());
+            }
+            let expected = match kind {
+                SampleKind::Payment(expected) => expected.map(|_| 1),
+                SampleKind::Pair => Ok(1),
+                SampleKind::Rejected(error) => Err(error),
+            };
+            for height in &heights {
+                let answer = sample_block(dir, *height)?;
+                check_result(&format!("block {height} with P and N"), verify_answer(&answer, &network), expected)?;
+            }
+            if matches!(kind, SampleKind::Pair) {
+                let only_n = crate::net::Network {
+                    pqblock_key: next_key, pqblock_next_key: None, ..network
+                };
+                let only_p = crate::net::Network { pqblock_next_key: None, ..network };
+                check_result(
+                    &format!("lower block {} with N alone", heights[0]),
+                    verify_answer(&sample_block(dir, heights[0])?, &only_n), Err(ProofError::Signature),
+                )?;
+                check_result(
+                    &format!("higher block {} with P alone", heights[1]),
+                    verify_answer(&sample_block(dir, heights[1])?, &only_p), Err(ProofError::Signature),
+                )?;
+            }
+            Ok(network)
         }
 
         struct TemporarySample(PathBuf);
@@ -1069,6 +1150,22 @@ pub(crate) mod tests {
             fn drop(&mut self) {
                 fs::remove_dir_all(&self.0).expect("remove temporary sample");
             }
+        }
+
+        fn copy_sample_network(source: &Path, dir: &Path) {
+            fs::create_dir_all(dir.join("keys")).unwrap();
+            fs::create_dir(dir.join("blocks")).unwrap();
+            for name in ["privnet.json", "keys/P.hex", "keys/N.hex"] {
+                fs::copy(source.join(name), dir.join(name)).unwrap();
+            }
+        }
+
+        fn write_sample_block(dir: &Path, block: &Value) {
+            let mut raw = hex::decode(block["header"].as_str().unwrap()).unwrap();
+            compact_size(1, &mut raw);
+            raw.extend(hex::decode(block["coinbase"].as_str().unwrap()).unwrap());
+            let height = block["height"].as_u64().unwrap();
+            fs::write(dir.join("blocks").join(format!("{height}.hex")), format!("{}\n", hex::encode(raw))).unwrap();
         }
 
         #[test]
@@ -1097,33 +1194,54 @@ pub(crate) mod tests {
             // Coinbase-only whole blocks avoid treating synthetic leaf hashes as transactions.
             let answer = signed_chain(&[a, a, a, &b, &b, &b], &Pinned::new(&network), &[]);
             for block in answer["blocks"].as_array().unwrap() {
-                let mut raw = hex::decode(block["header"].as_str().unwrap()).unwrap();
-                compact_size(1, &mut raw);
-                raw.extend(hex::decode(block["coinbase"].as_str().unwrap()).unwrap());
-                let height = block["height"].as_u64().unwrap();
-                fs::write(dir.join("blocks").join(format!("{height}.hex")), format!("{}\n", hex::encode(raw))).unwrap();
+                write_sample_block(dir, block);
             }
             fs::write(dir.join("answer.json"), serde_json::to_string(&answer).unwrap()).unwrap();
             fs::write(dir.join("answer-012345abcdef.json"), serde_json::to_string(&answer).unwrap()).unwrap();
-            let parsed = sample_at(dir, Ok(6));
-            assert_eq!(sample_block(dir, 22, &parsed), Ok(1));
-            assert_eq!(sample_block(dir, 23, &parsed), Ok(1));
-            let only_n = crate::net::Network {
-                pqblock_key: parsed.pqblock_next_key.unwrap(), pqblock_next_key: None, ..parsed
-            };
-            assert_eq!(sample_block(dir, 22, &only_n), Err(ProofError::Signature));
-            let only_p = crate::net::Network { pqblock_next_key: None, ..parsed };
-            assert_eq!(sample_block(dir, 23, &only_p), Err(ProofError::Signature));
+            let parsed = sample(dir.to_str().unwrap(), SampleKind::Payment(Ok(6)));
             assert_eq!(verify_answer(&answer, &crate::net::RELEASE), Err(ProofError::BeforeActivation));
             let wrong_challenge = crate::net::Network { challenge: crate::net::RELEASE.challenge, ..parsed };
             assert_eq!(verify_answer(&answer, &wrong_challenge), Err(ProofError::Signature));
 
-            // Exercise the named-sample entry with an absolute temporary path too.
-            sample(dir.to_str().unwrap(), Ok(6));
-            // A pair or rejected-block sample has no payment answer.
+            let pair = dir.join("land-pair");
+            copy_sample_network(dir, &pair);
+            for height in [22, 23] {
+                fs::copy(dir.join("blocks").join(format!("{height}.hex")), pair.join("blocks").join(format!("{height}.hex"))).unwrap();
+            }
+            sample(pair.to_str().unwrap(), SampleKind::Pair);
+
+            let rejected = dir.join("badblock-third-key");
+            copy_sample_network(dir, &rejected);
+            let c = mldsa::keypair_from_seed(&[44; 32]).unwrap();
+            let block = synthetic_block_with(23, [0; 32], &height_prefix(23), &[], &c, &Pinned::new(&network));
+            write_sample_block(&rejected, &block);
+            sample(rejected.to_str().unwrap(), SampleKind::Rejected(ProofError::Signature));
+
+            // A pair signed only with P does not demonstrate a change to N.
+            let block = synthetic_block_with(23, [0; 32], &height_prefix(23), &[], a, &Pinned::new(&network));
+            write_sample_block(&pair, &block);
+            let error = sample_at(&pair, SampleKind::Pair).unwrap_err();
+            assert!(error.contains("higher block 23 with P alone"), "{error}");
+            assert!(error.contains("expected Err(Signature), got Ok(1)"), "{error}");
+
+            // Answer-free kinds reject an answer, and pairs require exactly two blocks.
+            for (path, kind) in [(&pair, SampleKind::Pair), (&rejected, SampleKind::Rejected(ProofError::Signature))] {
+                fs::write(path.join("answer.json"), "{}").unwrap();
+                let error = sample_at(path, kind).unwrap_err();
+                assert!(error.contains("answer file is not allowed"), "{error}");
+                fs::remove_file(path.join("answer.json")).unwrap();
+            }
+            fs::remove_file(pair.join("blocks/23.hex")).unwrap();
+            let error = sample_at(&pair, SampleKind::Pair).unwrap_err();
+            assert!(error.contains("expected exactly two whole blocks"), "{error}");
+
+            // A versioned answer cannot replace the required base payment answer.
             fs::remove_file(dir.join("answer.json")).unwrap();
+            let error = sample_at(dir, SampleKind::Payment(Ok(6))).unwrap_err();
+            assert!(error.contains("payment sample: missing answer.json"), "{error}");
             fs::remove_file(dir.join("answer-012345abcdef.json")).unwrap();
-            sample(dir.to_str().unwrap(), Ok(1));
+            let error = sample_at(dir, SampleKind::Payment(Ok(6))).unwrap_err();
+            assert!(error.contains("payment sample: missing answer.json"), "{error}");
         }
     }
 }
