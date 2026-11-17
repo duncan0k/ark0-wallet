@@ -383,7 +383,7 @@ pub(crate) mod tests {
         assert!(!c.m5_not_upgraded && !c.source_not_upgraded && !c.one_source);
         assert_eq!(c.v2_template(), Some("e4-hybrid3"));
         assert_eq!(c.e4_spend_paths(), vec![Path::Schnorr, Path::Mldsa44, Path::Slhdsa128s]);
-        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Some(H5), Some(H5)));
+        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Ok(H5), Ok(H5)));
     }
 
     #[test]
@@ -515,7 +515,7 @@ pub(crate) mod tests {
                 assert_eq!((c.m5_listed, c.m5_not_upgraded, c.source_not_upgraded), (Some(true), false, false));
                 assert_eq!(c.v2_template(), Some("c0-pq2"));
                 assert_eq!(c.e4_spend_paths(), vec![Path::Slhdsa128s]);
-                assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (None, None));
+                assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Err(chain::E4LockTimeError::Closed), Err(chain::E4LockTimeError::Closed)));
             }
         }
     }

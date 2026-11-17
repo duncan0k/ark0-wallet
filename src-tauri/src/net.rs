@@ -257,6 +257,32 @@ pub mod privnet {
         }
 
         #[test]
+        fn high_standing_heights_parse_and_leave_existing_gates_unchanged_below_activation() {
+            use crate::chain::tests::m5_state_with;
+            use crate::chain::{check_with, Chain, E4LockTimeError, LOCKTIME_THRESHOLD};
+            let gates = |c: &Chain| (
+                c.mldsa44_allowed, c.mixed_allowed, c.pq2_allowed, c.pq2_spendable, c.c0_pq2_allowed,
+                c.source_not_upgraded, c.lock_time(), c.lock_time_for(false), c.lock_time_for(true),
+            );
+            for h5 in [LOCKTIME_THRESHOLD, u32::MAX] {
+                let mut v = standing_file();
+                v["heights"]["p2mr_standing"] = json!(h5);
+                let net = super::parse(&v).unwrap();
+                assert_eq!(net.standing.unwrap().height, h5);
+                let c = check_with(&m5_state_with(126, &net), &net).unwrap();
+                assert_eq!((c.m5_listed, c.standing_height, c.standing_tip), (Some(true), Some(h5), Some(126)));
+                assert!(!c.e4_allowed && !c.standing_active && !c.e4_spendable);
+                assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Err(E4LockTimeError::Closed), Err(E4LockTimeError::Closed)));
+                assert!(c.c0_pq2_allowed);
+                assert_eq!(c.v2_template(), Some("c0-pq2"));
+                let without = super::Network { standing: None, ..net };
+                let baseline = check_with(&m5_state_with(126, &without), &without).unwrap();
+                assert_eq!(gates(&c), gates(&baseline));
+                assert_eq!(c.v2_template(), baseline.v2_template());
+            }
+        }
+
+        #[test]
         fn old_files_keep_their_defaults_even_with_a_null_next_block_key() {
             for next_key in [false, true] {
                 let mut v = private_file();

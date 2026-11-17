@@ -24,6 +24,9 @@ use std::collections::HashSet;
 
 /// Blocks past an activation height before its addresses are handed out: room for a reorganization.
 pub const MARGIN: u32 = 6;
+/// An nLockTime below this value is a block height; from this value on it is a time.
+#[cfg_attr(not(test), allow(dead_code))]
+pub const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 // Bound each tripwire group before reading an API list.
 const MAX_TRIPWIRES: usize = 16;
 /// Ark-0's buried deployments: P2MR from block 1, OP_CHECKMLDSA44 (M1) from 8,600, the 0xe0 leaves and
@@ -208,6 +211,25 @@ pub enum ChainProblem {
     P2mrInactive,
 }
 
+/// Why a transaction creating an e4-hybrid3 output cannot get a height lock time.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum E4LockTimeError {
+    /// No e4-hybrid3 output may be made under the current chain state.
+    Closed,
+    /// The required lock time is at least LOCKTIME_THRESHOLD, so consensus reads it as a time.
+    NotAHeight(u32),
+}
+
+impl std::fmt::Display for E4LockTimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("No e4-hybrid3 output may be made now."),
+            Self::NotAHeight(t) => write!(f, "The required lock time {t} is a time rather than a block height."),
+        }
+    }
+}
+
 fn height(v: &Value) -> Option<u32> {
     v.as_u64().and_then(|n| u32::try_from(n).ok())
 }
@@ -353,7 +375,9 @@ fn standing_group(v: &Value, pins: &[StandingPin], ec: bool) -> Option<Vec<Stand
     let mut tripwires = Vec::new();
     for t in list {
         let outpoint = t.get("outpoint")?.as_str()?;
-        if !is_outpoint(outpoint) || !seen.insert(outpoint) {
+        let (txid, vout) = outpoint.split_once(':')?;
+        let canonical_index = vout.parse::<u32>().is_ok_and(|n| n.to_string() == vout);
+        if !is_hex64(txid) || !canonical_index || !seen.insert(outpoint) {
             return None;
         }
         let pin = pins.iter().find(|p| p.outpoint == outpoint)?;
@@ -539,14 +563,20 @@ impl Chain {
         }
     }
 
-    /// nLockTime for any transaction creating an e4-hybrid3 output, change included. A caller must
-    /// recheck this gate when confirming the spend; None forbids building such a transaction now.
+    /// Height nLockTime for any transaction creating an e4-hybrid3 output, change included: the higher
+    /// of the existing funding lock time and H5. Refuses a closed gate or a lock time consensus reads
+    /// as a time. A caller must handle the error and recheck this gate when confirming the spend.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn e4_lock_time(&self, creates_pq2: bool) -> Option<u32> {
+    pub fn e4_lock_time(&self, creates_pq2: bool) -> Result<u32, E4LockTimeError> {
         if !self.e4_allowed {
-            return None;
+            return Err(E4LockTimeError::Closed);
         }
-        Some(self.lock_time_for(creates_pq2).max(self.standing_height?))
+        let h5 = self.standing_height.ok_or(E4LockTimeError::Closed)?;
+        let t = self.lock_time_for(creates_pq2).max(h5);
+        if t >= LOCKTIME_THRESHOLD {
+            return Err(E4LockTimeError::NotAHeight(t));
+        }
+        Ok(t)
     }
 
     /// The permitted e4-hybrid3 leaves in witness-size order; an unknown state leaves SLH-DSA alone.
@@ -671,12 +701,149 @@ pub(crate) mod tests {
         s
     }
 
+    /// An unspent snapshot for an explicit network, independent of this build's loaded parameters.
+    pub(crate) fn m5_state_with(tip: u32, net: &Network) -> Value {
+        let mut s = m5_state(tip, false, false);
+        s["signet_challenge"] = json!(net.challenge);
+        for (name, height) in [
+            ("p2mr", net.p2mr_height), ("p2mr_mldsa44", net.mldsa44_height),
+            ("p2mr_tripwire", net.tripwire_height), ("p2mr_slhdsa128s", net.slhdsa128s_height),
+            ("p2mr_lattice_tripwire", net.h4t),
+        ] {
+            s["deployments"][name] = json!({"type": "buried", "active": tip >= height, "height": height});
+        }
+        s["tripwire"]["height"] = json!(net.tripwire_height);
+        s["tripwire"]["lattice"]["height"] = json!(net.h4t);
+        s["tripwire"]["lattice"]["tripwires"] = json!(net.lattice_tripwires.iter()
+            .map(|outpoint| json!({"outpoint": outpoint, "state": "unspent"})).collect::<Vec<_>>());
+        match net.standing {
+            Some(standing) => {
+                s["deployments"]["p2mr_standing"] = json!({"type": "buried", "active": tip >= standing.height, "height": standing.height});
+                s["tripwire"]["standing"]["height"] = json!(standing.height);
+                for (group, pins, key_field) in [
+                    ("ec_tripwires", standing.ec, "key"), ("mldsa_tripwires", standing.mldsa, "key_sha256"),
+                ] {
+                    s["tripwire"]["standing"][group] = json!(pins.iter().map(|pin| {
+                        let mut wire = json!({"outpoint": pin.outpoint, "state": "unspent"});
+                        if let Some(key) = pin.key { wire[key_field] = json!(key); }
+                        wire
+                    }).collect::<Vec<_>>());
+                }
+            }
+            None => {
+                s["deployments"].as_object_mut().unwrap().remove("p2mr_standing");
+                s["tripwire"].as_object_mut().unwrap().remove("standing");
+            }
+        }
+        s
+    }
+
     fn assert_standing_unknown(c: &Chain) {
         assert_eq!((c.standing_tip, c.standing_ec_disabled, c.standing_mldsa_disabled), (None, None, None));
         assert!(c.standing_ec_tripwires.is_empty() && c.standing_mldsa_tripwires.is_empty());
         assert!(!c.e4_allowed);
         assert_eq!(c.e4_spend_paths(), vec![Path::Slhdsa128s]);
-        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (None, None));
+        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Err(E4LockTimeError::Closed), Err(E4LockTimeError::Closed)));
+    }
+
+    #[test]
+    fn e4_funding_lock_time_rejects_standing_heights_read_as_time() {
+        assert_eq!(LOCKTIME_THRESHOLD, 500_000_000);
+        for h5 in [LOCKTIME_THRESHOLD - 1, LOCKTIME_THRESHOLD] {
+            let net = Network {
+                standing: Some(Standing { height: h5, ..crate::net::RELEASE.standing.unwrap() }),
+                ..crate::net::RELEASE
+            };
+            let tip = h5 + MARGIN;
+            let c = check_with(&m5_state_with(tip, &net), &net).unwrap();
+            assert!(c.e4_allowed && c.pq2_allowed);
+            assert_eq!((c.standing_tip, c.standing_ec_disabled, c.standing_mldsa_disabled), (Some(tip), Some(false), Some(false)));
+            let expected = if h5 == LOCKTIME_THRESHOLD { Err(E4LockTimeError::NotAHeight(h5)) } else { Ok(h5) };
+            assert_eq!(c.e4_lock_time(false), expected);
+            assert_eq!(c.e4_lock_time(true), expected);
+        }
+        assert!(E4LockTimeError::NotAHeight(LOCKTIME_THRESHOLD).to_string().contains("500000000"));
+        assert_eq!(E4LockTimeError::Closed.to_string(), "No e4-hybrid3 output may be made now.");
+    }
+
+    #[test]
+    fn e4_funding_lock_time_checks_the_pq2_lock_against_the_height_boundary() {
+        for h4t in [LOCKTIME_THRESHOLD - 1, LOCKTIME_THRESHOLD] {
+            let net = Network { h4t, ..crate::net::RELEASE };
+            let c = check_with(&m5_state_with(h4t + MARGIN, &net), &net).unwrap();
+            assert!(c.e4_allowed && c.pq2_allowed);
+            assert_eq!(c.lock_time_for(true), h4t);
+            assert_eq!(c.e4_lock_time(false), Ok(H5));
+            let expected = if h4t == LOCKTIME_THRESHOLD { Err(E4LockTimeError::NotAHeight(h4t)) } else { Ok(h4t) };
+            assert_eq!(c.e4_lock_time(true), expected);
+        }
+    }
+
+    #[test]
+    fn e4_funding_lock_time_keeps_valid_values_on_release_and_private_networks() {
+        const PINS: [StandingPin; 1] = [StandingPin {
+            outpoint: "abababababababababababababababababababababababababababababababab:0",
+            key: None,
+        }];
+        let private = Network {
+            challenge: "51", p2mr_height: 1, mldsa44_height: 2, tripwire_height: 3, slhdsa128s_height: 4,
+            h4t: 120,
+            lattice_tripwires: &["abababababababababababababababababababababababababababababababab:1"],
+            standing: Some(Standing { height: 100, ec: &PINS, mldsa: &PINS }),
+            ..crate::net::RELEASE
+        };
+        for (net, tip, ordinary, pq2) in [
+            (Network { ..crate::net::RELEASE }, H5 + MARGIN, 73_000, 73_000),
+            (private, 126, 100, 120),
+        ] {
+            let mut c = check_with(&m5_state_with(tip, &net), &net).unwrap();
+            assert!(c.e4_allowed && c.pq2_allowed);
+            assert_eq!(c.e4_lock_time(false), Ok(ordinary));
+            assert_eq!(c.e4_lock_time(true), Ok(pq2));
+            // Missing height is a closed gate even if a caller retained an old allowed flag.
+            c.standing_height = None;
+            assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Err(E4LockTimeError::Closed), Err(E4LockTimeError::Closed)));
+        }
+    }
+
+    #[test]
+    fn standing_outpoints_accept_canonical_u32_indices_and_reject_other_forms() {
+        const PINS: [StandingPin; 2] = [
+            StandingPin {
+                outpoint: "abababababababababababababababababababababababababababababababab:1000000",
+                key: None,
+            },
+            StandingPin {
+                outpoint: "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:4294967295",
+                key: None,
+            },
+        ];
+        let net = Network {
+            standing: Some(Standing { height: H5, ec: &PINS, mldsa: &PINS }),
+            ..crate::net::RELEASE
+        };
+        let s = m5_state_with(H5 + MARGIN, &net);
+        let c = check_with(&s, &net).unwrap();
+        assert!(c.e4_allowed);
+        assert_eq!((c.standing_tip, c.standing_ec_disabled, c.standing_mldsa_disabled), (Some(H5 + MARGIN), Some(false), Some(false)));
+        for group in [&c.standing_ec_tripwires, &c.standing_mldsa_tripwires] {
+            assert_eq!(group.iter().map(|wire| wire.outpoint.as_str()).collect::<Vec<_>>(), PINS.iter().map(|pin| pin.outpoint).collect::<Vec<_>>());
+        }
+        for group in ["ec_tripwires", "mldsa_tripwires"] {
+            for (index, vout) in [(0, "01000000"), (1, "4294967296"), (0, "+1000000")] {
+                let mut bad = s.clone();
+                let (txid, _) = PINS[index].outpoint.split_once(':').unwrap();
+                bad["tripwire"]["standing"][group][index]["outpoint"] = json!(format!("{txid}:{vout}"));
+                assert_standing_unknown(&check_with(&bad, &net).unwrap());
+            }
+            for (index, pin) in PINS.iter().enumerate() {
+                let mut bad = s.clone();
+                bad["tripwire"]["standing"][group][index]["outpoint"] = json!(pin.outpoint.to_ascii_uppercase());
+                assert_standing_unknown(&check_with(&bad, &net).unwrap());
+                // The M3 and lattice reader's six-digit index limit remains unchanged.
+                assert!(!is_outpoint(pin.outpoint));
+            }
+        }
     }
 
     #[test]
@@ -878,13 +1045,13 @@ pub(crate) mod tests {
     #[test]
     fn e4_funding_lock_time_never_goes_below_the_standing_height() {
         let c = check(&m5_state(H5 + 6, false, false)).unwrap();
-        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Some(H5), Some(H5)));
+        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Ok(H5), Ok(H5)));
         assert_eq!((c.lock_time(), c.lock_time_for(false), c.lock_time_for(true)), (TRIPWIRE_HEIGHT, TRIPWIRE_HEIGHT, H4T));
         let mut unknown = m5_state(H5 + 6, false, false);
         unknown["tripwire"].as_object_mut().unwrap().remove("standing");
         for s in [m5_state(H5 + 5, false, false), unknown, m4_state(H5 + 6, false)] {
             let c = check(&s).unwrap();
-            assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (None, None));
+            assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Err(E4LockTimeError::Closed), Err(E4LockTimeError::Closed)));
         }
         // On another network the existing pq2 lock may be higher than its standing height.
         let net = Network { standing: Some(Standing { height: 33_000, ..crate::net::RELEASE.standing.unwrap() }), ..crate::net::RELEASE };
@@ -892,7 +1059,7 @@ pub(crate) mod tests {
         s["deployments"]["p2mr_standing"]["height"] = json!(33_000);
         s["tripwire"]["standing"]["height"] = json!(33_000);
         let c = check_with(&s, &net).unwrap();
-        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Some(33_000), Some(H4T)));
+        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Ok(33_000), Ok(H4T)));
     }
 
     #[test]
