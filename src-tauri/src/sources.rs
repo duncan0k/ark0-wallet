@@ -75,8 +75,13 @@ fn merge_chain(mut a: Chain, mut b: Chain) -> (Chain, bool) {
     if a.tip > b.tip { std::mem::swap(&mut a, &mut b); }
     let wires = |c: &Chain| c.tripwires.iter().map(|t| (t.outpoint.clone(), t.unspent)).collect::<HashMap<_, _>>();
     let lattice_wires = |c: &Chain| c.lattice_tripwires.iter().map(|t| (t.outpoint.clone(), t.unspent)).collect::<HashMap<_, _>>();
+    let standing_wires = |tripwires: &[chain::StandingTripwire]| tripwires.iter().map(|t| (t.outpoint.clone(), t.clone())).collect::<HashMap<_, _>>();
     let disagree = b.tip - a.tip > 6 || a.ec_disabled != b.ec_disabled || wires(&a) != wires(&b)
-        || a.lattice_height != b.lattice_height || a.mldsa_disabled != b.mldsa_disabled || lattice_wires(&a) != lattice_wires(&b);
+        || a.lattice_height != b.lattice_height || a.mldsa_disabled != b.mldsa_disabled || lattice_wires(&a) != lattice_wires(&b)
+        || a.standing_height != b.standing_height || a.standing_ec_disabled != b.standing_ec_disabled
+        || a.standing_mldsa_disabled != b.standing_mldsa_disabled
+        || standing_wires(&a.standing_ec_tripwires) != standing_wires(&b.standing_ec_tripwires)
+        || standing_wires(&a.standing_mldsa_tripwires) != standing_wires(&b.standing_mldsa_tripwires);
     // pq2 opens only when both run the M4 rules and know the lattice state; if either sees ML-DSA-44 disabled,
     // it is disabled, and unknown on either side stays unknown.
     a.mldsa_disabled = match (a.mldsa_disabled, b.mldsa_disabled) {
@@ -96,6 +101,37 @@ fn merge_chain(mut a: Chain, mut b: Chain) -> (Chain, bool) {
             None => {
                 lattice_positions.insert(wire.outpoint.clone(), a.lattice_tripwires.len());
                 a.lattice_tripwires.push(wire);
+            }
+        }
+    }
+    // M5 is stricter than the lattice merge: unknown on either side makes both standing flags
+    // unknown, even when the other sees a disabled check.
+    let standing = a.standing_ec_disabled.zip(a.standing_mldsa_disabled)
+        .zip(b.standing_ec_disabled.zip(b.standing_mldsa_disabled));
+    (a.standing_ec_disabled, a.standing_mldsa_disabled) = match standing {
+        Some(((ec_a, mldsa_a), (ec_b, mldsa_b))) => (Some(ec_a || ec_b), Some(mldsa_a || mldsa_b)),
+        None => (None, None),
+    };
+    a.standing_height = a.standing_height.filter(|h| b.standing_height == Some(*h));
+    a.standing_tip = a.standing_tip.zip(b.standing_tip).map(|(x, y)| x.min(y));
+    a.m5_not_upgraded = matches!((a.m5_listed, b.m5_listed), (Some(true), Some(false)) | (Some(false), Some(true)));
+    a.standing_active &= b.standing_active;
+    a.e4_allowed &= b.e4_allowed && a.standing_height.is_some()
+        && a.standing_ec_disabled.is_some() && a.standing_mldsa_disabled.is_some();
+    a.e4_spendable &= b.e4_spendable && a.standing_height.is_some();
+    a.c0_pq2_allowed &= b.c0_pq2_allowed;
+    for (left, right) in [
+        (&mut a.standing_ec_tripwires, &mut b.standing_ec_tripwires),
+        (&mut a.standing_mldsa_tripwires, &mut b.standing_mldsa_tripwires),
+    ] {
+        let mut positions = left.iter().enumerate().map(|(i, t)| (t.outpoint.clone(), i)).collect::<HashMap<_, _>>();
+        for wire in std::mem::take(right) {
+            match positions.get(&wire.outpoint) {
+                Some(&i) => left[i].unspent &= wire.unspent,
+                None => {
+                    positions.insert(wire.outpoint.clone(), left.len());
+                    left.push(wire);
+                }
             }
         }
     }
@@ -216,7 +252,21 @@ impl Sources {
                 return Answer { value: Err(StateError::Chain(*problem)), flags: Flags::default() };
             }
         }
-        combine(a, b, merge_chain)
+        let mut answer = combine(a, b, merge_chain);
+        if let Ok(chain) = &mut answer.value {
+            chain.one_source = answer.flags.one_source;
+            if chain.one_source {
+                // The missing source has unknown standing state. Existing gates still use the
+                // answering source, and e4 coins remain spendable through SLH-DSA.
+                chain.standing_tip = None;
+                chain.standing_ec_disabled = None;
+                chain.standing_mldsa_disabled = None;
+                chain.standing_ec_tripwires.clear();
+                chain.standing_mldsa_tripwires.clear();
+                chain.e4_allowed = false;
+            }
+        }
+        answer
     }
 
     pub async fn coins(&self, address: &str) -> Answer<Result<Coins, ApiError>> {
@@ -309,6 +359,165 @@ pub(crate) mod tests {
 
     pub(crate) fn coins(utxos: Vec<Value>) -> String {
         json!({"utxos": utxos, "unconfirmed": [], "unconfirmed_complete": true, "truncated": false}).to_string()
+    }
+
+    fn standing_pair(a: Value, b: Value) -> Answer<Result<Chain, StateError>> {
+        let (left, first) = serve(vec![response(200, &a.to_string())]);
+        let (right, second) = serve(vec![response(200, &b.to_string())]);
+        let answer = block_on(Sources::new(left, right).state());
+        first.join().unwrap();
+        second.join().unwrap();
+        answer
+    }
+
+    #[test]
+    fn e4_opens_when_both_sources_agree_on_the_rules_and_current_state() {
+        use crate::chain::tests::m5_state;
+        use crate::chain::H5;
+        let answer = standing_pair(m5_state(H5 + 6, false, false), m5_state(H5 + 6, false, false));
+        assert_eq!(answer.flags, Flags::default());
+        let c = answer.value.unwrap();
+        assert_eq!((c.standing_height, c.standing_tip), (Some(H5), Some(H5 + 6)));
+        assert_eq!((c.standing_ec_disabled, c.standing_mldsa_disabled), (Some(false), Some(false)));
+        assert!(c.standing_active && c.e4_allowed && c.e4_spendable && c.c0_pq2_allowed && c.pq2_allowed);
+        assert!(!c.m5_not_upgraded && !c.source_not_upgraded && !c.one_source);
+        assert_eq!(c.v2_template(), Some("e4-hybrid3"));
+        assert_eq!(c.e4_spend_paths(), vec![Path::Schnorr, Path::Mldsa44, Path::Slhdsa128s]);
+        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Some(H5), Some(H5)));
+    }
+
+    #[test]
+    fn an_old_or_differently_configured_m5_peer_closes_only_e4() {
+        use crate::chain::tests::{m4_state, m5_state};
+        use crate::chain::{H4T, H5, TRIPWIRE_HEIGHT};
+        for reverse in [false, true] {
+            for kind in ["absent", "other height", "not buried"] {
+                let good = m5_state(H5 + 6, false, false);
+                let mut other = if kind == "absent" { m4_state(H5 + 6, false) } else { good.clone() };
+                if kind == "other height" {
+                    other["deployments"]["p2mr_standing"]["height"] = json!(H5 + 1);
+                } else if kind == "not buried" {
+                    other["deployments"]["p2mr_standing"]["type"] = json!("bip9");
+                }
+                let answer = if reverse { standing_pair(other, good) } else { standing_pair(good, other) };
+                assert_eq!(answer.flags, Flags { one_source: false, disagree: true }, "{kind}");
+                let c = answer.value.unwrap();
+                assert_eq!(c.m5_not_upgraded, kind == "absent", "{kind}");
+                assert_eq!(c.standing_height, None);
+                assert!(!c.e4_allowed && !c.e4_spendable && !c.source_not_upgraded && !c.one_source);
+                assert_eq!((c.standing_tip, c.standing_ec_disabled, c.standing_mldsa_disabled), (None, None, None));
+                assert_eq!(c.e4_spend_paths(), vec![Path::Slhdsa128s]);
+                assert!(c.mldsa44_allowed && c.mixed_allowed && c.pq2_allowed && c.pq2_spendable && c.c0_pq2_allowed);
+                assert_eq!(c.v2_template(), Some("c0-pq2"));
+                assert_eq!((c.lock_time(), c.lock_time_for(true)), (TRIPWIRE_HEIGHT, H4T));
+            }
+        }
+    }
+
+    #[test]
+    fn known_standing_flags_merge_by_either_disabled_and_unknown_overrides_both() {
+        use crate::chain::tests::m5_state;
+        use crate::chain::H5;
+        for reverse in [false, true] {
+            let a = m5_state(H5 + 6, true, false);
+            let b = m5_state(H5 + 6, false, true);
+            let answer = if reverse { standing_pair(b, a) } else { standing_pair(a, b) };
+            assert!(answer.flags.disagree && !answer.flags.one_source);
+            let c = answer.value.unwrap();
+            assert!(c.e4_allowed);
+            assert_eq!((c.standing_ec_disabled, c.standing_mldsa_disabled), (Some(true), Some(true)));
+            assert!(!c.standing_ec_tripwires[0].unspent && !c.standing_mldsa_tripwires[0].unspent);
+            assert_eq!(c.e4_spend_paths(), vec![Path::Slhdsa128s]);
+            for (ec, mldsa) in [(true, false), (false, true), (true, true)] {
+                let known = m5_state(H5 + 6, ec, mldsa);
+                let mut unknown = m5_state(H5 + 6, false, false);
+                unknown["tripwire"].as_object_mut().unwrap().remove("standing");
+                let answer = if reverse { standing_pair(unknown, known) } else { standing_pair(known, unknown) };
+                assert!(answer.flags.disagree && !answer.flags.one_source);
+                let c = answer.value.unwrap();
+                assert_eq!((c.standing_ec_disabled, c.standing_mldsa_disabled, c.standing_tip), (None, None, None));
+                assert!(!c.e4_allowed && c.e4_spendable && c.standing_active && c.pq2_allowed && c.c0_pq2_allowed);
+                assert_eq!(c.standing_height, Some(H5));
+                assert_eq!(c.v2_template(), Some("c0-pq2"));
+                assert_eq!(c.e4_spend_paths(), vec![Path::Slhdsa128s]);
+                // The union retains the known source's tripwires, without opening an unknown state.
+                assert_eq!((c.standing_ec_tripwires.len(), c.standing_mldsa_tripwires.len()), (1, 1));
+                assert_eq!(c.standing_ec_tripwires[0].unspent, !ec);
+                assert_eq!(c.standing_mldsa_tripwires[0].unspent, !mldsa);
+            }
+        }
+    }
+
+    #[test]
+    fn the_lower_standing_tip_controls_e4_and_both_sources_need_slhdsa128s() {
+        use crate::chain::tests::m5_state;
+        use crate::chain::H5;
+        for reverse in [false, true] {
+            for (low, high, open) in [(H5 + 5, H5 + 7, false), (H5 + 6, H5 + 8, true)] {
+                let (a, b) = (m5_state(low, false, false), m5_state(high, false, false));
+                let answer = if reverse { standing_pair(b, a) } else { standing_pair(a, b) };
+                assert_eq!(answer.flags, Flags::default());
+                let c = answer.value.unwrap();
+                assert_eq!((c.tip, c.standing_tip), (low, Some(low)));
+                assert_eq!((c.e4_allowed, c.e4_spendable), (open, open));
+                assert!(c.c0_pq2_allowed);
+            }
+            let good = m5_state(H5 + 6, false, false);
+            let mut missing = good.clone();
+            missing["deployments"].as_object_mut().unwrap().remove("p2mr_slhdsa128s");
+            let answer = if reverse { standing_pair(missing, good) } else { standing_pair(good, missing) };
+            let c = answer.value.unwrap();
+            assert!(!c.e4_allowed && !c.c0_pq2_allowed);
+            assert_eq!(c.v2_template(), None);
+            assert_eq!(c.standing_tip, Some(H5 + 6));
+        }
+    }
+
+    #[test]
+    fn either_standing_groups_metadata_difference_is_a_disagreement() {
+        use crate::chain::tests::m5_state;
+        use crate::chain::H5;
+        for reverse in [false, true] {
+            for group in ["ec_tripwires", "mldsa_tripwires"] {
+                let good = m5_state(H5 + 6, false, false);
+                let mut other = good.clone();
+                other["tripwire"]["standing"][group][0]["label"] = json!("tripwire");
+                let answer = if reverse { standing_pair(other, good) } else { standing_pair(good, other) };
+                assert!(answer.flags.disagree);
+                assert!(answer.value.unwrap().e4_allowed);
+            }
+        }
+    }
+
+    #[test]
+    fn one_source_keeps_existing_gates_but_clears_standing_state_in_either_position() {
+        use crate::chain::tests::m5_state;
+        use crate::chain::H5;
+        for reverse in [false, true] {
+            for (ec, mldsa) in [(false, false), (true, true)] {
+                let state = m5_state(H5 + 6, ec, mldsa);
+                let before = chain::check(&state).unwrap();
+                assert!(before.e4_allowed);
+                let (live, server) = serve(vec![response(200, &state.to_string())]);
+                let sources = if reverse { Sources::new(down(), live) } else { Sources::new(live, down()) };
+                let answer = block_on(sources.state());
+                server.join().unwrap();
+                assert_eq!(answer.flags, Flags { one_source: true, disagree: false });
+                let c = answer.value.unwrap();
+                assert!(c.one_source && !c.e4_allowed);
+                assert_eq!((c.standing_ec_disabled, c.standing_mldsa_disabled, c.standing_tip), (None, None, None));
+                assert!(c.standing_ec_tripwires.is_empty() && c.standing_mldsa_tripwires.is_empty());
+                assert_eq!((c.standing_height, c.standing_active, c.e4_spendable), (before.standing_height, before.standing_active, before.e4_spendable));
+                assert_eq!((c.pq2_allowed, c.pq2_spendable, c.c0_pq2_allowed), (before.pq2_allowed, before.pq2_spendable, before.c0_pq2_allowed));
+                assert!(c.e4_spendable && c.pq2_allowed && c.c0_pq2_allowed);
+                assert_eq!((c.mldsa44_allowed, c.mixed_allowed), (before.mldsa44_allowed, before.mixed_allowed));
+                assert_eq!((c.lock_time_for(false), c.lock_time_for(true)), (before.lock_time_for(false), before.lock_time_for(true)));
+                assert_eq!((c.m5_listed, c.m5_not_upgraded, c.source_not_upgraded), (Some(true), false, false));
+                assert_eq!(c.v2_template(), Some("c0-pq2"));
+                assert_eq!(c.e4_spend_paths(), vec![Path::Slhdsa128s]);
+                assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (None, None));
+            }
+        }
     }
 
     #[test]

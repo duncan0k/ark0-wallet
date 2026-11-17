@@ -10,8 +10,13 @@
 //! until the lattice tripwire state is known: read at the current tip, about Ark-0's three tripwires, with a
 //! flag that agrees with them; a node that does not report those rules at all is on Ark-0
 //! still, it just offers no pq2. Unknown state never opens anything: no pq2 address, no ML-DSA-44 leaf.
+//!
+//! e4-hybrid3 (M5) waits six blocks past H5 and for both sources to know the standing state. Its two
+//! tripwire groups independently disable Schnorr and ML-DSA-44; SLH-DSA always remains. Until that gate
+//! opens, version 2 uses c0-pq2 once OP_CHECKSLHDSA128S is six blocks deep.
 #[cfg(test)]
 use crate::keys::ARK0_CHALLENGE;
+use crate::net::{Network, Standing, StandingPin};
 use crate::p2mr::{Path, LATTICE_TRIPWIRED_LEAF_VERSION, TRIPWIRED_LEAF_VERSION};
 use serde::Serialize;
 use serde_json::Value;
@@ -19,7 +24,7 @@ use std::collections::HashSet;
 
 /// Blocks past an activation height before its addresses are handed out: room for a reorganization.
 pub const MARGIN: u32 = 6;
-// The network has two tripwires: leave room, but take no list of any length from an API.
+// Bound each tripwire group before reading an API list.
 const MAX_TRIPWIRES: usize = 16;
 /// Ark-0's buried deployments: P2MR from block 1, OP_CHECKMLDSA44 (M1) from 8,600, the 0xe0 leaves and
 /// the drill's tripwire (M3) from 30,000. They belong to the network the wallet is built for, like its
@@ -33,6 +38,10 @@ pub const TRIPWIRE_HEIGHT: u32 = 30_000;
 /// reports other heights is not describing Ark-0.
 pub const SLHDSA128S_HEIGHT: u32 = 32_000;
 pub const H4T: u32 = 55_000;
+/// H5: leaves of version 0xe4 and the standing tripwire rules, from 73,000.
+pub const H5: u32 = 73_000;
+/// The first height the version 2 wallet scans on Ark-0.
+pub const V2_FIRST_HEIGHT: u32 = 55_000;
 /// The transaction that made Ark-0's three lattice tripwires (outputs 0, 1 and 2; `net::RELEASE` lists
 /// them).
 #[cfg(test)]
@@ -127,6 +136,44 @@ pub struct Chain {
     /// Of the two sources, one lists both M4 deployments and the other has not upgraded (`m4_listed` false):
     /// which is why there is no pq2.
     pub source_not_upgraded: bool,
+    /// Some(true) when p2mr_standing is buried at this network's height; Some(false) when absent;
+    /// None for any other listing, including one on a network without standing rules.
+    pub m5_listed: Option<bool>,
+    pub standing_height: Option<u32>,
+    /// The current tip the standing state was read at; None when unknown.
+    pub standing_tip: Option<u32>,
+    pub standing_ec_disabled: Option<bool>,
+    pub standing_mldsa_disabled: Option<bool>,
+    pub standing_ec_tripwires: Vec<StandingTripwire>,
+    pub standing_mldsa_tripwires: Vec<StandingTripwire>,
+    /// The tip has reached H5: 0xe4 leaves are executed.
+    pub standing_active: bool,
+    /// e4-hybrid3 addresses and outputs may be made: H5 + 6, with a known standing state.
+    pub e4_allowed: bool,
+    /// e4-hybrid3 coins may be spent from H5 + 6, through SLH-DSA when the state is unknown.
+    pub e4_spendable: bool,
+    pub c0_pq2_allowed: bool,
+    /// One source lists M5 at its height and the other has not upgraded.
+    pub m5_not_upgraded: bool,
+    /// Only one source answered: no e4-hybrid3 address or output may be made.
+    pub one_source: bool,
+}
+
+/// A standing tripwire as reported; only the key field of its own group may be present.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StandingTripwire {
+    pub outpoint: String,
+    pub unspent: bool,
+    pub key: Option<String>,
+    pub key_sha256: Option<String>,
+    pub label: Option<String>,
+}
+
+struct StandingState {
+    ec_disabled: bool,
+    mldsa_disabled: bool,
+    ec_tripwires: Vec<StandingTripwire>,
+    mldsa_tripwires: Vec<StandingTripwire>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -235,11 +282,11 @@ fn optional_buried(deployments: &Value, name: &str, pinned: u32) -> Result<Optio
 }
 
 /// The lattice tripwire state, gettripwireinfo's `lattice` object read at `read_at`, when every field
-/// is of its type, the tripwires are exactly Ark-0's three, and the flag is what the node computes from
+/// is of its type, the tripwires are exactly the network's, and the flag is what the node computes from
 /// them: false while the rules are not active in the next block (read_at + 1 < height), else true exactly
 /// when any tripwire is missing. (height, ML-DSA-44 disabled from the next block, the tripwires); None
 /// otherwise: it is then unknown.
-fn lattice_state(v: &Value, read_at: u32) -> Option<(u32, bool, Vec<LatticeTripwire>)> {
+fn lattice_state(v: &Value, read_at: u32, net: &Network) -> Option<(u32, bool, Vec<LatticeTripwire>)> {
     if v.get("leaf_version")?.as_str()? != format!("{LATTICE_TRIPWIRED_LEAF_VERSION:x}") {
         return None;
     }
@@ -270,8 +317,8 @@ fn lattice_state(v: &Value, read_at: u32) -> Option<(u32, bool, Vec<LatticeTripw
         };
         tripwires.push(LatticeTripwire { outpoint: outpoint.to_string(), unspent, key_sha256, label });
     }
-    let ark0: HashSet<&str> = crate::net::network().lattice_tripwires.iter().copied().collect();
-    if seen.len() != ark0.len() || !seen.iter().all(|o| ark0.contains(*o)) {
+    let pinned: HashSet<&str> = net.lattice_tripwires.iter().copied().collect();
+    if seen.len() != pinned.len() || !seen.iter().all(|o| pinned.contains(*o)) {
         return None;
     }
     let height = height(v.get("height")?)?;
@@ -283,9 +330,75 @@ fn lattice_state(v: &Value, read_at: u32) -> Option<(u32, bool, Vec<LatticeTripw
     Some((height, disabled, tripwires))
 }
 
-/// The chain the API's /api/state describes, when it is Ark-0 with P2MR active.
+/// A key may be omitted; when given it must be the network's pinned key, never an API-chosen one.
+fn standing_key(v: &Value, name: &str, pinned: Option<&str>) -> Option<Option<String>> {
+    match v.get(name) {
+        None => Some(None),
+        Some(k) => {
+            let key = k.as_str()?;
+            if !is_hex64(key) || pinned != Some(key) {
+                return None;
+            }
+            Some(Some(key.to_string()))
+        }
+    }
+}
+
+fn standing_group(v: &Value, pins: &[StandingPin], ec: bool) -> Option<Vec<StandingTripwire>> {
+    let list = v.as_array()?;
+    if list.is_empty() || list.len() > MAX_TRIPWIRES || list.len() != pins.len() {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    let mut tripwires = Vec::new();
+    for t in list {
+        let outpoint = t.get("outpoint")?.as_str()?;
+        if !is_outpoint(outpoint) || !seen.insert(outpoint) {
+            return None;
+        }
+        let pin = pins.iter().find(|p| p.outpoint == outpoint)?;
+        let unspent = match t.get("state")?.as_str()? {
+            "unspent" => true,
+            "missing" => false,
+            _ => return None,
+        };
+        let key = standing_key(t, "key", if ec { pin.key } else { None })?;
+        let key_sha256 = standing_key(t, "key_sha256", if ec { None } else { pin.key })?;
+        let label = match t.get("label") {
+            None => None,
+            Some(l) => Some(l.as_str().filter(|l| is_label(l))?.to_string()),
+        };
+        tripwires.push(StandingTripwire { outpoint: outpoint.to_string(), unspent, key, key_sha256, label });
+    }
+    Some(tripwires)
+}
+
+/// The standing object at the current snapshot: exact height, leaf version and pinned groups, with
+/// both flags following the node's next-block rule. Each group has its own outpoint set.
+fn standing_state(v: &Value, read_at: u32, standing: &Standing) -> Option<StandingState> {
+    if v.get("leaf_version")?.as_str()? != "e4" || height(v.get("height")?)? != standing.height {
+        return None;
+    }
+    let ec_tripwires = standing_group(v.get("ec_tripwires")?, standing.ec, true)?;
+    let mldsa_tripwires = standing_group(v.get("mldsa_tripwires")?, standing.mldsa, false)?;
+    let ec_disabled = v.get("ec_disabled_next_block")?.as_bool()?;
+    let mldsa_disabled = v.get("mldsa_disabled_next_block")?.as_bool()?;
+    let active_next = read_at.saturating_add(1) >= standing.height;
+    if ec_disabled != (active_next && ec_tripwires.iter().any(|t| !t.unspent))
+        || mldsa_disabled != (active_next && mldsa_tripwires.iter().any(|t| !t.unspent))
+    {
+        return None;
+    }
+    Some(StandingState { ec_disabled, mldsa_disabled, ec_tripwires, mldsa_tripwires })
+}
+
+/// The chain the API's /api/state describes, when it is this build's network with P2MR active.
 pub fn check(state: &Value) -> Result<Chain, ChainProblem> {
-    let net = crate::net::network();
+    check_with(state, crate::net::network())
+}
+
+/// As `check`, against the network supplied by the caller.
+pub fn check_with(state: &Value, net: &Network) -> Result<Chain, ChainProblem> {
     let tip = state.get("blocks").and_then(height).ok_or(ChainProblem::WrongChain)?;
     if state.get("chain").and_then(Value::as_str) != Some("signet")
         || state.get("signet_challenge").and_then(Value::as_str) != Some(net.challenge)
@@ -311,6 +424,15 @@ pub fn check(state: &Value) -> Result<Chain, ChainProblem> {
         (true, false) if slhdsa128s.is_some() => Some(false),
         _ => lattice_height.map(|_| true),
     };
+    // M5 never changes chain identity: a missing, unreadable or differently placed deployment just
+    // leaves 0xe4 unavailable on this source.
+    let m5_listed = match deployments.get("p2mr_standing") {
+        None => Some(false),
+        Some(_) => net.standing.as_ref()
+            .filter(|s| buried(deployments, "p2mr_standing") == Some(s.height))
+            .map(|_| true),
+    };
+    let standing_height = net.standing.as_ref().filter(|_| m5_listed == Some(true)).map(|s| s.height);
     // The state counts only for the height and leaf version the mixed address is built for, read at a
     // tip the node has reached.
     let known = state.get("tripwire").and_then(tripwire_state).filter(|(at, h3, leaf, _, _)| {
@@ -327,9 +449,21 @@ pub fn check(state: &Value) -> Result<Chain, ChainProblem> {
         .and_then(height)
         .filter(|at| *at == tip);
     let lattice = match (lattice_height, read_at) {
-        (Some(h4t), Some(at)) => tripwire.and_then(|t| t.get("lattice")).and_then(|l| lattice_state(l, at)).filter(|(h, _, _)| *h == h4t).map(|l| (at, l)),
+        (Some(h4t), Some(at)) => tripwire.and_then(|t| t.get("lattice")).and_then(|l| lattice_state(l, at, net)).filter(|(h, _, _)| *h == h4t).map(|l| (at, l)),
         _ => None,
     };
+    let standing = match (standing_height, read_at, net.standing.as_ref()) {
+        (Some(_), Some(at), Some(pins)) => tripwire.and_then(|t| t.get("standing"))
+            .and_then(|s| standing_state(s, at, pins)).map(|s| (at, s)),
+        _ => None,
+    };
+    let standing_tip = standing.as_ref().map(|(at, _)| *at);
+    let standing_active = standing_height.is_some_and(|h| tip >= h);
+    let e4_spendable = standing_height.and_then(|h| h.checked_add(MARGIN)).is_some_and(|h| tip >= h);
+    let e4_allowed = slhdsa128s.is_some() && e4_spendable
+        && matches!((standing_height.and_then(|h| h.checked_add(MARGIN)), standing_tip), (Some(h), Some(at)) if at >= h);
+    let c0_pq2_allowed = slhdsa128s.and_then(|h| h.max(net.p2mr_height).max(net.mldsa44_height).checked_add(MARGIN))
+        .is_some_and(|h| tip >= h);
     let lattice_tip = lattice.as_ref().map(|(at, _)| *at);
     let pq2_allowed = matches!((lattice_height, lattice_tip), (Some(h), Some(t)) if t >= h.saturating_add(MARGIN) && tip >= h.saturating_add(MARGIN));
     let pq2_spendable = lattice_height.is_some_and(|h| tip >= h.saturating_add(MARGIN));
@@ -353,6 +487,19 @@ pub fn check(state: &Value) -> Result<Chain, ChainProblem> {
         pq2_spendable,
         m4_listed,
         source_not_upgraded: false,
+        m5_listed,
+        standing_height,
+        standing_tip,
+        standing_ec_disabled: standing.as_ref().map(|(_, s)| s.ec_disabled),
+        standing_mldsa_disabled: standing.as_ref().map(|(_, s)| s.mldsa_disabled),
+        standing_ec_tripwires: standing.as_ref().map(|(_, s)| s.ec_tripwires.clone()).unwrap_or_default(),
+        standing_mldsa_tripwires: standing.map(|(_, s)| s.mldsa_tripwires).unwrap_or_default(),
+        standing_active,
+        e4_allowed,
+        e4_spendable,
+        c0_pq2_allowed,
+        m5_not_upgraded: false,
+        one_source: false,
     })
 }
 
@@ -378,6 +525,51 @@ impl Chain {
             Some(h4t) if creates_pq2 && self.pq2_allowed => h4t,
             _ => self.lock_time(),
         }
+    }
+
+    /// The receiving and change template for version 2, recomputed from the current chain.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn v2_template(&self) -> Option<&'static str> {
+        if self.e4_allowed {
+            Some("e4-hybrid3")
+        } else if self.c0_pq2_allowed {
+            Some("c0-pq2")
+        } else {
+            None
+        }
+    }
+
+    /// nLockTime for any transaction creating an e4-hybrid3 output, change included. A caller must
+    /// recheck this gate when confirming the spend; None forbids building such a transaction now.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn e4_lock_time(&self, creates_pq2: bool) -> Option<u32> {
+        if !self.e4_allowed {
+            return None;
+        }
+        Some(self.lock_time_for(creates_pq2).max(self.standing_height?))
+    }
+
+    /// The permitted e4-hybrid3 leaves in witness-size order; an unknown state leaves SLH-DSA alone.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn e4_spend_paths(&self) -> Vec<Path> {
+        let mut paths = Vec::new();
+        if let (Some(ec), Some(mldsa)) = (self.standing_ec_disabled, self.standing_mldsa_disabled) {
+            if !ec { paths.push(Path::Schnorr); }
+            if !mldsa { paths.push(Path::Mldsa44); }
+        }
+        paths.push(Path::Slhdsa128s);
+        paths
+    }
+
+    /// Status of a verified e4-hybrid3 output at its confirmation height, or unconfirmed (None).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn e4_status(&self, height: Option<u32>) -> Option<Pq2Status> {
+        let h5 = self.standing_height?;
+        Some(match height {
+            None => Pq2Status::Pending,
+            Some(h) if h >= h5 => Pq2Status::Protected,
+            Some(_) => Pq2Status::Unprotected,
+        })
     }
 
     /// The leaf a spend from the mixed address takes: Schnorr while elliptic-curve checks are on, ML-DSA-44
@@ -453,6 +645,400 @@ pub(crate) mod tests {
             "mldsa_disabled_next_block": mldsa_disabled
         });
         s
+    }
+
+    /// A node with M5 configured, including the metadata it fixes for Ark-0.
+    pub(crate) fn m5_state(tip: u32, ec_disabled: bool, mldsa_disabled: bool) -> Value {
+        let mut s = m4_state(tip, false);
+        s["deployments"]["p2mr_standing"] = json!({"type": "buried", "active": tip >= H5, "height": H5});
+        s["tripwire"]["standing"] = json!({
+            "height": H5, "leaf_version": "e4",
+            "ec_tripwires": [{
+                "outpoint": "4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1",
+                "state": if ec_disabled { "missing" } else { "unspent" },
+                "key": "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0",
+                "label": "BIP-341 NUMS"
+            }],
+            "mldsa_tripwires": [{
+                "outpoint": "aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0",
+                "state": if mldsa_disabled { "missing" } else { "unspent" },
+                "key_sha256": "591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805",
+                "label": "NUMS ML-DSA-44"
+            }],
+            "ec_disabled_next_block": ec_disabled,
+            "mldsa_disabled_next_block": mldsa_disabled
+        });
+        s
+    }
+
+    fn assert_standing_unknown(c: &Chain) {
+        assert_eq!((c.standing_tip, c.standing_ec_disabled, c.standing_mldsa_disabled), (None, None, None));
+        assert!(c.standing_ec_tripwires.is_empty() && c.standing_mldsa_tripwires.is_empty());
+        assert!(!c.e4_allowed);
+        assert_eq!(c.e4_spend_paths(), vec![Path::Slhdsa128s]);
+        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (None, None));
+    }
+
+    #[test]
+    fn standing_deployments_never_change_chain_identity_or_existing_gates() {
+        let baseline = serde_json::to_value(check(&m4_state(H5 + 6, false)).unwrap()).unwrap();
+        for deployment in [
+            None,
+            Some(json!({"type": "bip9", "height": H5})),
+            Some(json!({"type": "buried"})),
+            Some(json!({"type": "buried", "height": H5 - 1})),
+            Some(json!({"type": "buried", "height": H5 + 1})),
+            Some(json!({"type": "buried", "height": "73000"})),
+            Some(json!(null)), Some(json!([])), Some(json!(false)),
+        ] {
+            let mut s = m5_state(H5 + 6, false, false);
+            match deployment.as_ref() {
+                Some(d) => s["deployments"]["p2mr_standing"] = d.clone(),
+                None => { s["deployments"].as_object_mut().unwrap().remove("p2mr_standing"); }
+            }
+            let c = check(&s).unwrap();
+            assert_eq!(c.m5_listed, if deployment.is_none() { Some(false) } else { None });
+            assert_eq!(c.standing_height, None);
+            assert!(!c.standing_active && !c.e4_spendable);
+            assert_standing_unknown(&c);
+            assert_eq!(c.v2_template(), Some("c0-pq2"));
+            assert_eq!((c.lock_time(), c.lock_time_for(true)), (TRIPWIRE_HEIGHT, H4T));
+            let actual = serde_json::to_value(&c).unwrap();
+            for (name, value) in baseline.as_object().unwrap() {
+                // The baseline includes the new fields; compare every pre-M5 field by name.
+                if ["tip", "tip_time", "mldsa44_height", "mldsa44_allowed", "tripwire_height",
+                    "tripwire_tip", "ec_disabled", "tripwires", "mixed_allowed", "lattice_height",
+                    "lattice_tip", "mldsa_disabled", "lattice_tripwires", "pq2_allowed", "pq2_spendable",
+                    "m4_listed", "source_not_upgraded"].contains(&name.as_str())
+                {
+                    assert_eq!(&actual[name], value, "{name}: {deployment:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_pre_activation_standing_snapshot_is_known_even_when_both_groups_are_missing() {
+        let mut s = m5_state(H5 - 100, false, false);
+        for group in ["ec_tripwires", "mldsa_tripwires"] {
+            s["tripwire"]["standing"][group][0]["state"] = json!("missing");
+        }
+        let c = check(&s).unwrap();
+        assert_eq!((c.m5_listed, c.standing_height, c.standing_tip), (Some(true), Some(H5), Some(H5 - 100)));
+        assert_eq!((c.standing_ec_disabled, c.standing_mldsa_disabled), (Some(false), Some(false)));
+        assert!(!c.standing_active && !c.e4_allowed && !c.e4_spendable);
+        assert!(!c.standing_ec_tripwires[0].unspent && !c.standing_mldsa_tripwires[0].unspent);
+    }
+
+    #[test]
+    fn version_two_switches_templates_at_h5_plus_six_and_back_on_a_reorganization() {
+        assert_eq!(crate::net::RELEASE.v2_first_height, V2_FIRST_HEIGHT);
+        for (tip, open) in [(H5 + 5, false), (H5 + 6, true), (H5 + 5, false)] {
+            let c = check(&m5_state(tip, false, false)).unwrap();
+            assert_eq!((c.standing_height, c.standing_tip), (Some(H5), Some(tip)));
+            assert_eq!((c.standing_ec_disabled, c.standing_mldsa_disabled), (Some(false), Some(false)));
+            assert!(c.standing_active && c.c0_pq2_allowed);
+            assert_eq!((c.e4_allowed, c.e4_spendable), (open, open));
+            assert_eq!(c.v2_template(), Some(if open { "e4-hybrid3" } else { "c0-pq2" }));
+            assert_eq!(c.standing_ec_tripwires[0].key.as_deref(), Some("50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"));
+            assert_eq!(c.standing_ec_tripwires[0].label.as_deref(), Some("BIP-341 NUMS"));
+            assert_eq!(c.standing_mldsa_tripwires[0].key_sha256.as_deref(), Some("591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805"));
+            assert_eq!(c.standing_mldsa_tripwires[0].label.as_deref(), Some("NUMS ML-DSA-44"));
+        }
+        assert!(!check(&m5_state(H5 - 1, false, false)).unwrap().standing_active);
+        assert!(check(&m5_state(H5, false, false)).unwrap().standing_active);
+    }
+
+    #[test]
+    fn standing_flags_follow_each_group_only_when_the_next_block_reaches_h5() {
+        for (group, flag) in [("ec_tripwires", "ec_disabled_next_block"), ("mldsa_tripwires", "mldsa_disabled_next_block")] {
+            for missing in [false, true] {
+                for tip in [H5 - 2, H5 - 1, H5, H5 + 6] {
+                    let mut s = m5_state(tip, false, false);
+                    s["tripwire"]["standing"][group][0]["state"] = json!(if missing { "missing" } else { "unspent" });
+                    let expected = tip >= H5 - 1 && missing;
+                    s["tripwire"]["standing"][flag] = json!(expected);
+                    let c = check(&s).unwrap();
+                    assert_eq!(c.standing_tip, Some(tip), "{group}: {tip}, {missing}");
+                    assert_eq!(c.standing_ec_disabled, Some(group == "ec_tripwires" && expected));
+                    assert_eq!(c.standing_mldsa_disabled, Some(group == "mldsa_tripwires" && expected));
+                    s["tripwire"]["standing"][flag] = json!(!expected);
+                    assert_standing_unknown(&check(&s).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn check_with_reads_two_pinned_outpoints_and_keeps_the_groups_independent() {
+        const PINS: [StandingPin; 2] = [
+            StandingPin {
+                outpoint: "0000000000000000000000000000000000000000000000000000000000000000:0",
+                key: Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            },
+            StandingPin {
+                outpoint: "1111111111111111111111111111111111111111111111111111111111111111:1",
+                key: Some("1111111111111111111111111111111111111111111111111111111111111111"),
+            },
+        ];
+        let net = Network { standing: Some(Standing { height: H5, ec: &PINS, mldsa: &PINS }), ..crate::net::RELEASE };
+        for (group, flag, ec) in [("ec_tripwires", "ec_disabled_next_block", true), ("mldsa_tripwires", "mldsa_disabled_next_block", false)] {
+            let mut s = m5_state(H5 + 6, false, false);
+            for (name, key) in [("ec_tripwires", "key"), ("mldsa_tripwires", "key_sha256")] {
+                s["tripwire"]["standing"][name] = json!(PINS.iter().map(|p| {
+                    let mut wire = json!({"outpoint": p.outpoint, "state": "unspent"});
+                    wire[key] = json!(p.key.unwrap());
+                    wire
+                }).collect::<Vec<_>>());
+            }
+            s["tripwire"]["standing"][group][1]["state"] = json!("missing");
+            s["tripwire"]["standing"][flag] = json!(true);
+            let c = check_with(&s, &net).unwrap();
+            assert!(c.e4_allowed);
+            assert_eq!((c.standing_ec_disabled, c.standing_mldsa_disabled), (Some(ec), Some(!ec)));
+            assert_eq!((c.standing_ec_tripwires.len(), c.standing_mldsa_tripwires.len()), (2, 2));
+            // Each group's copy of a shared outpoint has its own state.
+            assert_eq!(c.standing_ec_tripwires[1].unspent, !ec);
+            assert_eq!(c.standing_mldsa_tripwires[1].unspent, ec);
+            s["tripwire"]["standing"][flag] = json!(false);
+            assert_standing_unknown(&check_with(&s, &net).unwrap());
+            // A pinned outpoint may not be omitted or repeated within either group.
+            s["tripwire"]["standing"][flag] = json!(true);
+            let valid = s.clone();
+            s["tripwire"]["standing"][group].as_array_mut().unwrap().pop();
+            assert_standing_unknown(&check_with(&s, &net).unwrap());
+            let mut s = valid;
+            s["tripwire"]["standing"][group][1] = s["tripwire"]["standing"][group][0].clone();
+            assert_standing_unknown(&check_with(&s, &net).unwrap());
+        }
+    }
+
+    #[test]
+    fn unpinned_keys_must_be_absent_and_a_network_without_standing_has_no_e4() {
+        const PINS: [StandingPin; 1] = [StandingPin {
+            outpoint: "0000000000000000000000000000000000000000000000000000000000000000:0",
+            key: None,
+        }];
+        let net = Network { standing: Some(Standing { height: H5, ec: &PINS, mldsa: &PINS }), ..crate::net::RELEASE };
+        let mut s = m5_state(H5 + 6, false, false);
+        for group in ["ec_tripwires", "mldsa_tripwires"] {
+            s["tripwire"]["standing"][group] = json!([{"outpoint": PINS[0].outpoint, "state": "unspent"}]);
+        }
+        assert!(check_with(&s, &net).unwrap().e4_allowed);
+        // A single outpoint may be in both groups with different states.
+        s["tripwire"]["standing"]["ec_tripwires"][0]["state"] = json!("missing");
+        s["tripwire"]["standing"]["ec_disabled_next_block"] = json!(true);
+        let c = check_with(&s, &net).unwrap();
+        assert_eq!((c.standing_ec_disabled, c.standing_mldsa_disabled), (Some(true), Some(false)));
+        for (group, key) in [("ec_tripwires", "key"), ("mldsa_tripwires", "key_sha256")] {
+            let mut bad = s.clone();
+            bad["tripwire"]["standing"][group][0][key] = json!("00".repeat(32));
+            assert_standing_unknown(&check_with(&bad, &net).unwrap());
+        }
+        let net = Network { standing: None, ..crate::net::RELEASE };
+        for h in [1, H5, H5 + 1] {
+            let mut s = m5_state(H5 + 6, false, false);
+            s["deployments"]["p2mr_standing"]["height"] = json!(h);
+            let c = check_with(&s, &net).unwrap();
+            assert_eq!((c.m5_listed, c.standing_height), (None, None));
+            assert!(!c.e4_spendable && c.pq2_allowed && c.c0_pq2_allowed);
+            assert_standing_unknown(&c);
+        }
+    }
+
+    #[test]
+    fn check_with_uses_its_network_for_lattice_outpoints_too() {
+        const LATTICE: [&str; 1] = ["0000000000000000000000000000000000000000000000000000000000000000:0"];
+        let net = Network { lattice_tripwires: &LATTICE, ..crate::net::RELEASE };
+        let mut s = m4_state(H4T + 6, false);
+        s["tripwire"]["lattice"]["tripwires"] = json!([{"outpoint": LATTICE[0], "state": "unspent"}]);
+        assert!(check_with(&s, &net).unwrap().pq2_allowed);
+        assert!(!check(&s).unwrap().pq2_allowed);
+    }
+
+    #[test]
+    fn e4_spend_paths_follow_both_flags_and_unknown_leaves_slh_alone() {
+        for (ec, mldsa, paths) in [
+            (false, false, vec![Path::Schnorr, Path::Mldsa44, Path::Slhdsa128s]),
+            (true, false, vec![Path::Mldsa44, Path::Slhdsa128s]),
+            (false, true, vec![Path::Schnorr, Path::Slhdsa128s]),
+            (true, true, vec![Path::Slhdsa128s]),
+        ] {
+            let c = check(&m5_state(H5 + 6, ec, mldsa)).unwrap();
+            assert!(c.e4_allowed);
+            assert_eq!(c.e4_spend_paths(), paths);
+        }
+        let mut s = m5_state(H5 + 6, false, false);
+        s["tripwire"].as_object_mut().unwrap().remove("standing");
+        let c = check(&s).unwrap();
+        assert_standing_unknown(&c);
+        assert!(c.e4_spendable && c.standing_active && c.pq2_allowed);
+    }
+
+    #[test]
+    fn e4_funding_lock_time_never_goes_below_the_standing_height() {
+        let c = check(&m5_state(H5 + 6, false, false)).unwrap();
+        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Some(H5), Some(H5)));
+        assert_eq!((c.lock_time(), c.lock_time_for(false), c.lock_time_for(true)), (TRIPWIRE_HEIGHT, TRIPWIRE_HEIGHT, H4T));
+        let mut unknown = m5_state(H5 + 6, false, false);
+        unknown["tripwire"].as_object_mut().unwrap().remove("standing");
+        for s in [m5_state(H5 + 5, false, false), unknown, m4_state(H5 + 6, false)] {
+            let c = check(&s).unwrap();
+            assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (None, None));
+        }
+        // On another network the existing pq2 lock may be higher than its standing height.
+        let net = Network { standing: Some(Standing { height: 33_000, ..crate::net::RELEASE.standing.unwrap() }), ..crate::net::RELEASE };
+        let mut s = m5_state(H4T + 6, false, false);
+        s["deployments"]["p2mr_standing"]["height"] = json!(33_000);
+        s["tripwire"]["standing"]["height"] = json!(33_000);
+        let c = check_with(&s, &net).unwrap();
+        assert_eq!((c.e4_lock_time(false), c.e4_lock_time(true)), (Some(33_000), Some(H4T)));
+    }
+
+    #[test]
+    fn e4_status_uses_the_confirmation_height_and_requires_a_standing_deployment() {
+        let c = check(&m5_state(H5 + 6, false, false)).unwrap();
+        assert_eq!(c.e4_status(Some(H5 - 1)), Some(Pq2Status::Unprotected));
+        assert_eq!(c.e4_status(Some(H5)), Some(Pq2Status::Protected));
+        assert_eq!(c.e4_status(Some(H5 + 1)), Some(Pq2Status::Protected));
+        assert_eq!(c.e4_status(None), Some(Pq2Status::Pending));
+        let c = check(&m4_state(H5 + 6, false)).unwrap();
+        for h in [None, Some(H5 - 1), Some(H5)] { assert_eq!(c.e4_status(h), None); }
+    }
+
+    #[test]
+    fn c0_pq2_requires_all_three_opcode_deployments_and_six_blocks() {
+        for (tip, allowed) in [(32_005, false), (32_006, true)] {
+            let c = check(&m4_state(tip, false)).unwrap();
+            assert_eq!(c.c0_pq2_allowed, allowed);
+            assert_eq!(c.v2_template(), if allowed { Some("c0-pq2") } else { None });
+        }
+        for deployment in [None, Some(json!({"type": "bip9", "height": SLHDSA128S_HEIGHT})), Some(json!({"type": "buried"}))] {
+            let mut s = m5_state(H5 + 6, false, false);
+            match deployment {
+                None => { s["deployments"].as_object_mut().unwrap().remove("p2mr_slhdsa128s"); }
+                Some(d) => s["deployments"]["p2mr_slhdsa128s"] = d,
+            }
+            let c = check(&s).unwrap();
+            assert!(!c.c0_pq2_allowed && !c.e4_allowed);
+            assert_eq!(c.v2_template(), None);
+            assert_eq!(c.standing_tip, Some(H5 + 6));
+        }
+    }
+
+    #[test]
+    fn standing_snapshots_require_the_current_tip_and_strict_field_types() {
+        let unknown = |s: &Value, what: &str| {
+            let c = check(s).unwrap();
+            assert_eq!(c.standing_height, Some(H5), "{what}");
+            assert!(c.standing_active && c.e4_spendable && c.c0_pq2_allowed, "{what}");
+            assert_standing_unknown(&c);
+        };
+        for at in [H5 + 5, H5 + 7] {
+            let mut s = m5_state(H5 + 6, false, false);
+            s["tripwire"]["tip_height"] = json!(at);
+            unknown(&s, "another snapshot tip");
+        }
+        for name in ["tip_height", "tip_hash"] {
+            let mut s = m5_state(H5 + 6, false, false);
+            s["tripwire"].as_object_mut().unwrap().remove(name);
+            unknown(&s, name);
+            for bad in [json!(null), json!(false), json!([]), json!({}), json!("wrong"), json!(-1)] {
+                let mut s = m5_state(H5 + 6, false, false);
+                s["tripwire"][name] = bad;
+                unknown(&s, name);
+            }
+        }
+        let mut s = m5_state(H5 + 6, false, false);
+        s["tripwire"]["tip_hash"] = json!("AB".repeat(32));
+        unknown(&s, "upper-case hash");
+        for bad in [json!(null), json!(false), json!([]), json!("e4")] {
+            let mut s = m5_state(H5 + 6, false, false);
+            s["tripwire"]["standing"] = bad;
+            unknown(&s, "standing is not an object");
+        }
+        let mut s = m5_state(H5 + 6, false, false);
+        s["tripwire"].as_object_mut().unwrap().remove("standing");
+        unknown(&s, "no standing object");
+        for name in ["height", "leaf_version", "ec_tripwires", "mldsa_tripwires", "ec_disabled_next_block", "mldsa_disabled_next_block"] {
+            let mut s = m5_state(H5 + 6, false, false);
+            s["tripwire"]["standing"].as_object_mut().unwrap().remove(name);
+            unknown(&s, name);
+        }
+        for (name, bad) in [
+            ("height", json!(null)), ("height", json!("73000")), ("height", json!(false)),
+            ("height", json!(-1)), ("height", json!(1.5)), ("height", json!(4_294_967_296u64)),
+            ("height", json!(H5 - 1)), ("height", json!(H5 + 1)),
+            ("leaf_version", json!("c0")), ("leaf_version", json!("E4")),
+            ("leaf_version", json!(228)), ("leaf_version", json!(null)),
+            ("ec_disabled_next_block", json!("false")), ("ec_disabled_next_block", json!(0)),
+            ("ec_disabled_next_block", json!(null)), ("ec_disabled_next_block", json!([])),
+            ("mldsa_disabled_next_block", json!("false")), ("mldsa_disabled_next_block", json!(0)),
+            ("mldsa_disabled_next_block", json!(null)), ("mldsa_disabled_next_block", json!({})),
+        ] {
+            let mut s = m5_state(H5 + 6, false, false);
+            s["tripwire"]["standing"][name] = bad;
+            unknown(&s, name);
+        }
+        for (group, key) in [("ec_tripwires", "key"), ("mldsa_tripwires", "key_sha256")] {
+            for bad in [json!(null), json!(false), json!({}), json!("outpoint"), json!([]),
+                json!((0..17).map(|i| json!({"outpoint": format!("{}:{i}", "ab".repeat(32)), "state": "unspent"})).collect::<Vec<_>>())]
+            {
+                let mut s = m5_state(H5 + 6, false, false);
+                s["tripwire"]["standing"][group] = bad;
+                unknown(&s, group);
+            }
+            let mut s = m5_state(H5 + 6, false, false);
+            let duplicate = s["tripwire"]["standing"][group][0].clone();
+            s["tripwire"]["standing"][group].as_array_mut().unwrap().push(duplicate);
+            unknown(&s, "duplicate outpoint");
+            for name in ["outpoint", "state"] {
+                let mut s = m5_state(H5 + 6, false, false);
+                s["tripwire"]["standing"][group][0].as_object_mut().unwrap().remove(name);
+                unknown(&s, name);
+                for bad in [json!(null), json!(false), json!([]), json!({}), json!(1)] {
+                    let mut s = m5_state(H5 + 6, false, false);
+                    s["tripwire"]["standing"][group][0][name] = bad;
+                    unknown(&s, name);
+                }
+            }
+            for bad in [json!("ab:0"), json!(format!("{}:0", "ab".repeat(32))), json!(format!("{}:01", "ab".repeat(32)))] {
+                let mut s = m5_state(H5 + 6, false, false);
+                s["tripwire"]["standing"][group][0]["outpoint"] = bad;
+                unknown(&s, "wrong outpoint");
+            }
+            let mut s = m5_state(H5 + 6, false, false);
+            s["tripwire"]["standing"][group][0]["state"] = json!("spent");
+            unknown(&s, "unknown outpoint state");
+            for name in [key, "label"] {
+                for bad in [json!(null), json!(false), json!([]), json!({}), json!(1)] {
+                    let mut s = m5_state(H5 + 6, false, false);
+                    s["tripwire"]["standing"][group][0][name] = bad;
+                    unknown(&s, name);
+                }
+            }
+            for bad in [json!("abc"), json!("AB".repeat(32)), json!("00".repeat(32))] {
+                let mut s = m5_state(H5 + 6, false, false);
+                s["tripwire"]["standing"][group][0][key] = bad;
+                unknown(&s, "wrong pinned key");
+            }
+            for bad in [json!(""), json!("a\nb"), json!("x".repeat(65)), json!("\u{00e9}")] {
+                let mut s = m5_state(H5 + 6, false, false);
+                s["tripwire"]["standing"][group][0]["label"] = bad;
+                unknown(&s, "not a short printable ASCII label");
+            }
+        }
+        // Keys and labels are optional, even for a pinned output; only given values are checked.
+        let mut s = m5_state(H5 + 6, false, false);
+        for group in ["ec_tripwires", "mldsa_tripwires"] {
+            s["tripwire"]["standing"][group][0].as_object_mut().unwrap().retain(|k, _| k == "outpoint" || k == "state");
+        }
+        assert!(check(&s).unwrap().e4_allowed);
+        // A malformed M5-only object cannot close any pre-existing gate.
+        s["tripwire"]["standing"] = json!("unknown");
+        let c = check(&s).unwrap();
+        assert!(c.mldsa44_allowed && c.mixed_allowed && c.pq2_allowed && c.pq2_spendable);
+        assert_standing_unknown(&c);
     }
 
     #[test]

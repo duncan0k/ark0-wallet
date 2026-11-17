@@ -2,11 +2,11 @@
 //! (`RELEASE`). A build with the `privnet` feature, for tests on a private network only, reads them once
 //! at startup from the JSON file that `ARK0_PRIVNET_CONFIG` names, and keeps its files under an app
 //! identifier of its own: it never opens or writes a release wallet's files.
-use crate::chain::{H4T, MLDSA44_HEIGHT, P2MR_HEIGHT, PQBLOCK_HEIGHT, PQBLOCK_KEY, SLHDSA128S_HEIGHT, TRIPWIRE_HEIGHT};
+use crate::chain::{H4T, H5, MLDSA44_HEIGHT, P2MR_HEIGHT, PQBLOCK_HEIGHT, PQBLOCK_KEY, SLHDSA128S_HEIGHT, TRIPWIRE_HEIGHT, V2_FIRST_HEIGHT};
 use crate::keys::ARK0_CHALLENGE;
 
 /// The parameters of a network: its signet challenge, the two API bases, the buried heights, the lattice
-/// tripwire outputs and the ML-DSA-44 block signature.
+/// and standing tripwire outputs, the version 2 scan start and the ML-DSA-44 block signature.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Network {
     pub challenge: &'static str,
@@ -18,8 +18,26 @@ pub struct Network {
     /// H4T, the height of `p2mr_lattice_tripwire`.
     pub h4t: u32,
     pub lattice_tripwires: &'static [&'static str],
+    pub v2_first_height: u32,
+    /// None when this network has no standing rules or 0xe4 leaves.
+    pub standing: Option<Standing>,
     pub pqblock_height: u32,
     pub pqblock_key: &'static str,
+}
+
+/// An outpoint and its pinned x-only key (EC) or key SHA-256 (ML-DSA-44), when fixed by the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StandingPin {
+    pub outpoint: &'static str,
+    pub key: Option<&'static str>,
+}
+
+/// The standing rules' height and two independent groups of tripwires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Standing {
+    pub height: u32,
+    pub ec: &'static [StandingPin],
+    pub mldsa: &'static [StandingPin],
 }
 
 /// Ark-0's three lattice tripwires, outputs 0, 1 and 2 of `LATTICE_TRIPWIRE_TXID` (a test checks it).
@@ -28,6 +46,16 @@ const ARK0_LATTICE: [&str; 3] = [
     "aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:1",
     "aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:2",
 ];
+
+/// Ark-0's standing tripwires, with the keys the node reports for these fixed outputs.
+const ARK0_STANDING_EC: [StandingPin; 1] = [StandingPin {
+    outpoint: "4319a38c0842846474ff038b54f22aec844147a97c2abc462bfb92957c1bc3a0:1",
+    key: Some("50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0"),
+}];
+const ARK0_STANDING_MLDSA: [StandingPin; 1] = [StandingPin {
+    outpoint: "aac5a1fef01545c338de92bceda520684a49682f2ec546900a4dbe99eba8827c:0",
+    key: Some("591dae318a0fdde81a590eab8c8581e07657d2c30b97cf31d87bafe636c92805"),
+}];
 
 /// Ark-0.
 pub const RELEASE: Network = Network {
@@ -39,6 +67,8 @@ pub const RELEASE: Network = Network {
     slhdsa128s_height: SLHDSA128S_HEIGHT,
     h4t: H4T,
     lattice_tripwires: &ARK0_LATTICE,
+    v2_first_height: V2_FIRST_HEIGHT,
+    standing: Some(Standing { height: H5, ec: &ARK0_STANDING_EC, mldsa: &ARK0_STANDING_MLDSA }),
     pqblock_height: PQBLOCK_HEIGHT,
     pqblock_key: PQBLOCK_KEY,
 };
@@ -54,7 +84,7 @@ pub use privnet::{load, network, APP_IDENTIFIER};
 
 #[cfg(feature = "privnet")]
 pub mod privnet {
-    use super::Network;
+    use super::{Network, Standing, StandingPin};
     use serde_json::Value;
     use std::sync::OnceLock;
 
@@ -80,7 +110,10 @@ pub mod privnet {
     /// Reads the file `ARK0_PRIVNET_CONFIG` names, once. The file:
     /// {"api_bases": [a, b], "signet_challenge": hex, "heights": {"p2mr", "mldsa44", "tripwire",
     /// "slhdsa128s", "p2mr_lattice_tripwire"}, "lattice_tripwires": ["txid:vout", ...],
-    /// "pqblock": {"height", "key": hex or null}}. A base is https://, or http:// to 127.0.0.1.
+    /// "pqblock": {"height", "key": hex or null}}. Optional: "v2_first_height" (at least 1, default 1),
+    /// and both "heights.p2mr_standing" and "standing_tripwires": {"ec": [...], "mldsa": [...]}, each
+    /// group 1 to 16 distinct outpoints without pinned keys. The standing height must be at least
+    /// "tripwire" and "slhdsa128s". A base is https://, or http:// to 127.0.0.1.
     pub fn load() -> Result<&'static Network, String> {
         if let Some(n) = LOADED.get() {
             return Ok(n);
@@ -113,6 +146,25 @@ pub mod privnet {
         Ok(leak(s))
     }
 
+    fn standing_tripwires(v: &Value, group: &str) -> Result<&'static [StandingPin], String> {
+        let what = format!("standing_tripwires.{group}");
+        let list = v.get(group).and_then(Value::as_array).filter(|l| !l.is_empty() && l.len() <= 16)
+            .ok_or(format!("{what}: 1 to 16 outpoints"))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut pins = Vec::new();
+        for o in list {
+            let s = o.as_str().ok_or(format!("{what}: strings"))?;
+            let (txid, vout) = s.split_once(':').ok_or(format!("{s}: txid:vout"))?;
+            hex_of(Some(&Value::from(txid)), "standing tripwire txid", Some(32))?;
+            vout.parse::<u32>().ok().filter(|n| n.to_string() == vout).ok_or(format!("{s}: txid:vout"))?;
+            if !seen.insert(s) {
+                return Err(format!("{what}: duplicate outpoint {s}"));
+            }
+            pins.push(StandingPin { outpoint: leak(s), key: None });
+        }
+        Ok(Box::leak(pins.into_boxed_slice()))
+    }
+
     pub(super) fn parse(v: &Value) -> Result<Network, String> {
         let bases = v.get("api_bases").and_then(Value::as_array).filter(|b| b.len() == 2).ok_or("api_bases: two bases")?;
         let heights = v.get("heights").ok_or("heights")?;
@@ -133,6 +185,26 @@ pub mod privnet {
                 Ok(leak(s))
             })
             .collect::<Result<_, String>>()?;
+        let v2_first_height = match v.get("v2_first_height") {
+            None => 1,
+            Some(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n >= 1)
+                .ok_or("v2_first_height: a height of at least 1")?,
+        };
+        let standing = match (heights.get("p2mr_standing"), v.get("standing_tripwires")) {
+            (None, None) => None,
+            (Some(_), Some(groups)) => {
+                let height = h("p2mr_standing")?;
+                if height < h("tripwire")? || height < h("slhdsa128s")? {
+                    return Err("heights.p2mr_standing: must be at or above tripwire and slhdsa128s".into());
+                }
+                Some(Standing {
+                    height,
+                    ec: standing_tripwires(groups, "ec")?,
+                    mldsa: standing_tripwires(groups, "mldsa")?,
+                })
+            }
+            _ => return Err("heights.p2mr_standing and standing_tripwires: both or neither are required".into()),
+        };
         let pqblock = v.get("pqblock").ok_or("pqblock")?;
         let pqblock_height = pqblock.get("height").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or("pqblock.height")?;
         let pqblock_key = match pqblock.get("key") {
@@ -148,6 +220,8 @@ pub mod privnet {
             slhdsa128s_height: h("slhdsa128s")?,
             h4t: h("p2mr_lattice_tripwire")?,
             lattice_tripwires: Box::leak(lattice.into_boxed_slice()),
+            v2_first_height,
+            standing,
             pqblock_height,
             pqblock_key,
         };
@@ -160,6 +234,128 @@ pub mod privnet {
     #[cfg(test)]
     mod tests {
         use serde_json::json;
+
+        fn private_file() -> serde_json::Value {
+            json!({
+                "api_bases": ["http://127.0.0.1:18501", "http://127.0.0.1:18502"],
+                "signet_challenge": "51",
+                "heights": {"p2mr": 1, "mldsa44": 2, "tripwire": 3, "slhdsa128s": 4, "p2mr_lattice_tripwire": 120},
+                "lattice_tripwires": [format!("{}:0", "ab".repeat(32))],
+                "pqblock": {"height": 1_000_000, "key": null}
+            })
+        }
+
+        fn standing_file() -> serde_json::Value {
+            let mut v = private_file();
+            v["v2_first_height"] = json!(55);
+            v["heights"]["p2mr_standing"] = json!(150);
+            v["standing_tripwires"] = json!({
+                "ec": [format!("{}:0", "cd".repeat(32))],
+                "mldsa": [format!("{}:1", "ef".repeat(32))]
+            });
+            v
+        }
+
+        #[test]
+        fn old_files_keep_their_defaults_even_with_a_null_next_block_key() {
+            for next_key in [false, true] {
+                let mut v = private_file();
+                if next_key { v["pqblock"]["next_key"] = json!(null); }
+                let n = super::parse(&v).unwrap();
+                assert_eq!((n.v2_first_height, n.standing), (1, None));
+                assert_eq!((n.pqblock_height, n.pqblock_key), (1_000_000, crate::net::RELEASE.pqblock_key));
+            }
+        }
+
+        #[test]
+        fn standing_files_pin_outpoints_without_keys_and_allow_a_shared_outpoint() {
+            let v = standing_file();
+            let n = super::parse(&v).unwrap();
+            let s = n.standing.unwrap();
+            assert_eq!((n.v2_first_height, s.height), (55, 150));
+            assert_eq!((s.ec.len(), s.mldsa.len()), (1, 1));
+            assert_eq!(s.ec[0].outpoint, format!("{}:0", "cd".repeat(32)));
+            assert_eq!(s.mldsa[0].outpoint, format!("{}:1", "ef".repeat(32)));
+            assert!(s.ec[0].key.is_none() && s.mldsa[0].key.is_none());
+            let mut v = v.clone();
+            v.as_object_mut().unwrap().remove("v2_first_height");
+            v["standing_tripwires"]["mldsa"] = v["standing_tripwires"]["ec"].clone();
+            let n = super::parse(&v).unwrap();
+            assert_eq!(n.v2_first_height, 1);
+            assert_eq!(n.standing.unwrap().ec, n.standing.unwrap().mldsa);
+            // Each group accepts its full limit, independently.
+            for group in ["ec", "mldsa"] {
+                v["standing_tripwires"][group] = json!((0..16).map(|i| format!("{}:{i}", "cd".repeat(32))).collect::<Vec<_>>());
+            }
+            let s = super::parse(&v).unwrap().standing.unwrap();
+            assert_eq!((s.ec.len(), s.mldsa.len()), (16, 16));
+        }
+
+        #[test]
+        fn the_scan_start_must_be_a_positive_height() {
+            for bad in [json!(0), json!(-1), json!(1.5), json!("55"), json!(true), json!(null), json!(4_294_967_296u64)] {
+                let mut v = private_file();
+                v["v2_first_height"] = bad.clone();
+                assert!(super::parse(&v).unwrap_err().contains("v2_first_height"), "{bad}");
+            }
+            let mut v = private_file();
+            v["v2_first_height"] = json!(1);
+            assert_eq!(super::parse(&v).unwrap().v2_first_height, 1);
+        }
+
+        #[test]
+        fn standing_fields_are_paired_and_the_height_follows_both_opcode_heights() {
+            let mut v = standing_file();
+            v["heights"].as_object_mut().unwrap().remove("p2mr_standing");
+            assert!(super::parse(&v).unwrap_err().contains("both or neither"));
+            let mut v = standing_file();
+            v.as_object_mut().unwrap().remove("standing_tripwires");
+            assert!(super::parse(&v).unwrap_err().contains("both or neither"));
+            for bad in [json!(0), json!(-1), json!(1.5), json!("150"), json!(false), json!(null), json!(4_294_967_296u64)] {
+                let mut v = standing_file();
+                v["heights"]["p2mr_standing"] = bad.clone();
+                assert!(super::parse(&v).unwrap_err().contains("p2mr_standing"), "{bad}");
+            }
+            for (tripwire, slhdsa128s) in [(6, 4), (3, 6)] {
+                let mut v = standing_file();
+                v["heights"]["tripwire"] = json!(tripwire);
+                v["heights"]["slhdsa128s"] = json!(slhdsa128s);
+                v["heights"]["p2mr_standing"] = json!(5);
+                assert!(super::parse(&v).unwrap_err().contains("at or above"));
+            }
+            let mut v = standing_file();
+            v["heights"]["tripwire"] = json!(4);
+            v["heights"]["p2mr_standing"] = json!(4);
+            assert_eq!(super::parse(&v).unwrap().standing.unwrap().height, 4);
+        }
+
+        #[test]
+        fn standing_groups_refuse_bad_types_outpoints_duplicates_and_sizes() {
+            for bad in [json!(null), json!(false), json!([]), json!("ec"), json!({})] {
+                let mut v = standing_file();
+                v["standing_tripwires"] = bad.clone();
+                assert!(super::parse(&v).is_err(), "{bad}");
+            }
+            for group in ["ec", "mldsa"] {
+                let mut v = standing_file();
+                v["standing_tripwires"].as_object_mut().unwrap().remove(group);
+                assert!(super::parse(&v).is_err(), "{group}");
+                for bad in [
+                    json!(null), json!(true), json!({}), json!("outpoint"), json!([]),
+                    json!([1]), json!([null]), json!(["ab:0"]),
+                    json!([format!("{}:0", "AB".repeat(32))]),
+                    json!([format!("{}:01", "ab".repeat(32))]),
+                    json!([format!("{}:-1", "ab".repeat(32))]),
+                    json!([format!("{}:4294967296", "ab".repeat(32))]),
+                    json!([format!("{}:0", "ab".repeat(32)), format!("{}:0", "ab".repeat(32))]),
+                    json!((0..17).map(|i| format!("{}:{i}", "ab".repeat(32))).collect::<Vec<_>>()),
+                ] {
+                    let mut v = standing_file();
+                    v["standing_tripwires"][group] = bad.clone();
+                    assert!(super::parse(&v).is_err(), "{group}: {bad}");
+                }
+            }
+        }
 
         #[test]
         fn before_a_file_is_read_a_unit_test_sees_ark0() {
