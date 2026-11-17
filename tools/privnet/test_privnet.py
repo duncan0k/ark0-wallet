@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import io
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -88,11 +89,33 @@ class Harness(unittest.TestCase):
             self.assertEqual([next(a for a in args if a.startswith("--address=")) for args in seen],
                              ["--address=new1", "--address=new2", "--address=new3"])
             wait.assert_called_with(self.net | {"invalidated": "block11"}, 11)
+            self.assertTrue(all(f"--grind-cmd={p.UTIL} grind" in args for args in seen))
             seen.clear()
             self.assertEqual(p.mine(2, dict(self.net, m5=False)), 13)
             self.assertEqual([next(a for a in args if a.startswith("--address=")) for args in seen],
                              ["--address=fixed", "--address=fixed"])
-            self.assertIn(f"--grind-cmd={p.UTIL} grind", seen[0])
+            self.assertTrue(all(f"--grind-cmd={os.path.join(p.BIN, 'bitcoin-util')} grind" in args for args in seen))
+
+    def test_grinder_environment(self):
+        for override in (None, p.UTIL):
+            env = dict(os.environ, PRIVNET_BIN=p.BIN)
+            env.pop("PRIVNET_UTIL", None)
+            if override is not None:
+                env["PRIVNET_UTIL"] = override
+            # Load the environment settings as a new command invocation would.
+            with patch.dict(os.environ, env, clear=True):
+                spec = importlib.util.spec_from_file_location("privnet_grinder", p.__file__)
+                harness = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(harness)
+                for m5 in (False, True):
+                    with self.subTest(override=override, m5=m5):
+                        expected = override if m5 and override is not None else os.path.join(p.BIN, "bitcoin-util")
+                        with patch.object(harness, "cli", side_effect=[10, "new-address"]), \
+                             patch.object(harness.subprocess, "run") as miner, \
+                             patch.object(harness, "wait_synced"), patch.object(harness, "refresh_outputs"):
+                            self.assertEqual(harness.mine(1, dict(self.net, m5=m5)), 11)
+                        miner.assert_called_once()
+                        self.assertIn(f"--grind-cmd={expected} grind", miner.call_args.args[0])
 
     def test_waits_for_same_block(self):
         hashes = iter(("a", "b", "a", "c", "c", "c"))
@@ -221,7 +244,7 @@ class Harness(unittest.TestCase):
             self.assertEqual(tree, "input-web")
             self.assertEqual(height[0], 290)
             return out
-        with patch.dict(sys.modules, modules), patch.dict(os.environ, PRIVNET_M5="1", PRIVNET_H5="300", PRIVNET_WEB_TREE="input-web"), patch.object(p, "cli", side_effect=cli), patch.object(p, "mine", side_effect=mine), patch.object(p, "tripwire", side_effect=spend), patch.object(p, "start_nodes"), patch.object(p, "stop_nodes"), patch.object(p, "start_gate"), patch.object(p, "start_sites") as sites, patch.object(p, "web_prepare", side_effect=prepare), contextlib.redirect_stdout(io.StringIO()):
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, PRIVNET_M5="1", PRIVNET_H5="300", PRIVNET_WEB_TREE="input-web", PRIVNET_UTIL=p.UTIL), patch.object(p, "cli", side_effect=cli), patch.object(p, "mine", side_effect=mine), patch.object(p, "tripwire", side_effect=spend), patch.object(p, "start_nodes"), patch.object(p, "stop_nodes"), patch.object(p, "start_gate"), patch.object(p, "start_sites") as sites, patch.object(p, "web_prepare", side_effect=prepare), contextlib.redirect_stdout(io.StringIO()):
             p.setup()
         net = p.network()
         self.assertTrue(net["m5"])

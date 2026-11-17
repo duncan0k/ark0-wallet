@@ -194,7 +194,8 @@ def wait_synced(net, height):
 def mine(count, net=None):
     net = net or network()
     miner = os.path.join(SRC, "contrib", "signet", "miner")
-    grind = f"{UTIL} grind"
+    grinder = UTIL if net.get("m5") else os.path.join(BIN, "bitcoin-util")
+    grind = f"{grinder} grind"
     command = " ".join(cli_args("n1", net, "signer"))
     height = cli("n1", "getblockcount", net=net)
     for _ in range(count):

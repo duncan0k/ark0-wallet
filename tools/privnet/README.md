@@ -95,10 +95,11 @@ web tree with wallet dependencies already installed. No package name or package-
     export PRIVNET_WEB_TREE=/path/to/web PRIVNET_DIR=/tmp/new-m5-network
     python3 tools/privnet/privnet.py setup
 
-PRIVNET_H5 is restricted to 180 through 2000, inclusive. PRIVNET_UTIL optionally names the bitcoin-util executable;
-its default is PRIVNET_BIN/bitcoin-util. The package supplies bitcoind and bitcoin-cli. The source supplies
-contrib/signet/miner and test/functional/test_framework. A different package can be substituted through the
-environment; repeat setup on a new directory and the smoke run before using the release candidate.
+PRIVNET_H5 is restricted to 180 through 2000, inclusive. PRIVNET_UTIL optionally names the bitcoin-util executable
+in M5 mode only; its default is PRIVNET_BIN/bitcoin-util. M4 always uses PRIVNET_BIN/bitcoin-util. The package
+supplies bitcoind and bitcoin-cli. The source supplies contrib/signet/miner and test/functional/test_framework.
+A different package can be substituted through the environment; repeat setup on a new directory and the smoke
+run before using the release candidate.
 
 network.json records m5, mode, h5, v2_first_height (160), binary_sha256, the four named outputs and spend heights,
 and each site's prepared tree in sites. It also contains the block-signing private key: do not publish this file.
@@ -169,6 +170,8 @@ failState, unfailState, restartServer, and close. pay accepts bigint satoshis. p
 numeric tip height. Chain-changing methods wait for site A's cached state to match both the new height and hash.
 setTip invalidates height + 1 on every node when moving down and mines exactly the difference when moving up; it
 never reconsiders the invalidated branch. restoreTripwire is absent. close leaves the network running.
+Reorganizing below a tripwire spend restores its confirmed output, but the spend can return to the mempool and
+be mined again when the chain grows.
 PRIVNET_PYTHON optionally selects the Python executable (default python3). The optional run and request hooks are
 for fake-only tests.
 
