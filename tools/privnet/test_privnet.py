@@ -1,0 +1,276 @@
+"""Fake-only harness tests: python3 -m unittest discover -s tools/privnet -p test_privnet.py."""
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+import privnet as p
+
+
+class Harness(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        for name, value in (("DIR", str(self.root / "net")), ("BIN", str(self.root / "bin")),
+                            ("SRC", str(self.root / "src")), ("SITE", str(self.root / "old")),
+                            ("UTIL", str(self.root / "util"))):
+            patcher = patch.object(p, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        Path(p.DIR).mkdir()
+        Path(p.BIN).mkdir()
+        for file in (Path(p.BIN) / "bitcoind", Path(p.BIN) / "bitcoin-cli", Path(p.UTIL)):
+            file.write_bytes(file.name.encode())
+        self.net = dict(challenge="51", m5=True, h5=300, v2_first_height=160, rules=True,
+                        tripwires=["tx:0", "tx:1"], lattice_tripwires=["tx:2", "tx:3", "tx:4"],
+                        coinbase_address="fixed", time_base=100,
+                        outputs={name: dict(outpoint=outpoint, spent=False, height=None)
+                                 for name, outpoint in zip(
+                                     ("standing-0", "standing-1", "m3-drill", "lattice-drill"),
+                                     ("tx:0", "tx:2", "tx:1", "tx:4"))})
+        p.save_network(self.net)
+
+    def test_node_options(self):
+        for mode in (False, True):
+            net = dict(self.net, m5=mode)
+            for name, port in p.NODES.items():
+                expected = [f"-datadir={p.path(name)}", "-signet", "-signetchallenge=51", f"-rpcport={port}",
+                            f"-port={port + 1}", "-bind=127.0.0.1", "-rpcuser=wallet",
+                            "-rpcpassword=privnet-wallet-rpc", "-txindex=1", "-txospenderindex=1",
+                            "-blockfilterindex=1", "-fallbackfee=0.0002", "-dnsseed=0", "-fixedseeds=0",
+                            "-listenonion=0", "-debug=net"]
+                expected += [f"-addnode=127.0.0.1:{other + 1}" for node, other in p.NODES.items() if node != name]
+                expected += ["-signetmldsa44=120", "-signettripwire=130@tx:0,tx:1", "-signetslhdsa128s=140"]
+                if name != "n3":
+                    expected += ["-signetlatticetripwire=160@tx:2,tx:3,tx:4"]
+                    if mode:
+                        expected += ["-signetstanding=300@tx:0@tx:2"]
+                self.assertEqual(p.node_args(name, net), expected)
+            self.assertFalse(any("standing" in arg for arg in p.node_args("n1", dict(net, rules=False))))
+            self.assertFalse(any("standing" in arg for arg in p.cli_args("n1", net)))
+
+    def test_heights(self):
+        for value in ("179", "2001", "bad"):
+            with patch.dict(os.environ, PRIVNET_H5=value), self.assertRaises(SystemExit):
+                p.m5_height()
+        for value in ("180", "2000", "300"):
+            with patch.dict(os.environ, PRIVNET_H5=value):
+                self.assertEqual(p.m5_height(), int(value))
+
+    def test_mining_and_invalidation(self):
+        height, addresses, seen = [10], iter(("new1", "new2", "new3")), []
+        def cli(node, method, *args, **kwargs):
+            if method == "getblockcount":
+                return height[0]
+            if method == "getnewaddress":
+                self.assertEqual(kwargs["wallet"], "funds")
+                return next(addresses)
+            if method == "getblockhash":
+                return "block11"
+            if method == "invalidateblock":
+                self.assertEqual(args, ("block11",))
+                height[0] = 10
+        def miner(args, **kwargs):
+            seen.append(args)
+            height[0] += 1
+        with patch.object(p, "cli", side_effect=cli), patch.object(p.subprocess, "run", side_effect=miner), patch.object(p, "wait_synced") as wait:
+            self.assertEqual(p.mine(2), 12)
+            p.on_every_node("invalidateblock", 11)
+            self.assertEqual(p.mine(1), 11)
+            self.assertEqual([next(a for a in args if a.startswith("--address=")) for args in seen],
+                             ["--address=new1", "--address=new2", "--address=new3"])
+            wait.assert_called_with(self.net | {"invalidated": "block11"}, 11)
+            seen.clear()
+            self.assertEqual(p.mine(2, dict(self.net, m5=False)), 13)
+            self.assertEqual([next(a for a in args if a.startswith("--address=")) for args in seen],
+                             ["--address=fixed", "--address=fixed"])
+            self.assertIn(f"--grind-cmd={p.UTIL} grind", seen[0])
+
+    def test_waits_for_same_block(self):
+        hashes = iter(("a", "b", "a", "c", "c", "c"))
+        def cli(node, method, **kwargs):
+            return 300 if method == "getblockcount" else next(hashes)
+        with patch.object(p, "cli", side_effect=cli) as calls, patch.object(p.time, "sleep") as sleep:
+            p.wait_synced(self.net, 300)
+            self.assertEqual(sum(call.args[1] == "getbestblockhash" for call in calls.call_args_list), 6)
+            sleep.assert_called_once_with(0.1)
+
+    def test_spend_metadata_after_reorg_and_remine(self):
+        self.net["outputs"]["standing-0"].update(txid="spend", spent=True, height=300)
+        with patch.object(p, "cli", return_value={"confirmations": 0}):
+            p.refresh_outputs(self.net)
+        self.assertFalse(p.network()["outputs"]["standing-0"]["spent"])
+        self.assertIsNone(p.network()["outputs"]["standing-0"]["height"])
+        with patch.object(p, "cli", side_effect=[{"confirmations": 1, "blockhash": "new"}, {"height": 302}]):
+            p.refresh_outputs(self.net)
+        self.assertTrue(p.network()["outputs"]["standing-0"]["spent"])
+        self.assertEqual(p.network()["outputs"]["standing-0"]["height"], 302)
+
+    def test_tripwire(self):
+        def cli(node, method, *args, **kwargs):
+            return {"gettxout": {}, "getnewaddress": "funds", "createrawtransaction": "raw",
+                    "signrawtransactionwithwallet": {"complete": True, "hex": "signed"},
+                    "sendrawtransaction": "spend"}[method]
+        with patch.object(p, "cli", side_effect=cli), patch.object(p, "mine", return_value=301) as mine:
+            self.assertEqual(p.tripwire("standing-0"), {"txid": "spend", "height": 301})
+            mine.assert_called_once()
+        self.assertEqual(p.network()["outputs"]["standing-0"], dict(outpoint="tx:0", spent=True, height=301, txid="spend"))
+        with patch.object(p, "cli", return_value=None), self.assertRaises(SystemExit):
+            p.tripwire("standing-0")
+        p.save_network(dict(self.net, m5=False))
+        with patch.object(p, "cli", side_effect=cli), patch.object(p, "mine", return_value=301), self.assertRaises(SystemExit):
+            p.tripwire("standing-0")
+
+    def tree(self):
+        tree = self.root / "web"
+        (tree / "wallet" / "node_modules").mkdir(parents=True)
+        (tree / "ark0web" / "static").mkdir(parents=True)
+        for name in ("wallet.js", "slh-worker.js", "other.js"):
+            (tree / "ark0web" / "static" / name).write_text("old")
+        return tree
+
+    def builder(self, args, **kwargs):
+        config = json.loads(Path(args[3]).read_text())
+        self.assertEqual(config, dict(signet_challenge="51", h5=300, v2_first_height=160))
+        self.assertEqual(args[:3], ["node", "build.mjs", "--test-network"])
+        self.assertEqual(args[4], "--outdir")
+        bundles = Path(args[5])
+        self.assertEqual(list(bundles.iterdir()), [])
+        (bundles / "wallet.js").write_text("new-wallet")
+        (bundles / "slh-worker.js").write_text("new-worker")
+        line = f"Test network: SHA-256 {hashlib.sha256(bytes.fromhex('51')).hexdigest()}, h5 300, v2_first_height 160\n"
+        return subprocess.CompletedProcess(args, 0, line, "")
+
+    def test_web_prepare(self):
+        tree, out = self.tree(), self.root / "prepared"
+        with patch.object(p.subprocess, "run", side_effect=self.builder):
+            self.assertEqual(p.web_prepare(str(tree), str(out)), str(out))
+        self.assertEqual((out / "ark0web/static/wallet.js").read_text(), "new-wallet")
+        self.assertEqual((out / "ark0web/static/slh-worker.js").read_text(), "new-worker")
+        self.assertEqual((out / "ark0web/static/other.js").read_text(), "old")
+        self.assertFalse((out / "wallet/node_modules").exists())
+        self.assertEqual(p.prepared_tree(str(out), self.net), str(out))
+        self.assertFalse((out / ".privnet-incomplete").exists())
+        with patch.object(p.subprocess, "run", side_effect=self.builder), self.assertRaises(SystemExit):
+            p.web_prepare(str(tree), str(out))
+        with self.assertRaises(SystemExit):
+            p.prepared_tree(str(tree), self.net)
+        (out / "ark0web/static/wallet.js").write_text("tampered")
+        with self.assertRaises(SystemExit):
+            p.prepared_tree(str(out), self.net)
+
+    def test_failed_build(self):
+        tree = self.tree()
+        for kind in ("failed", "no-line", "no-bundles"):
+            out = self.root / kind
+            def build(args, **kwargs):
+                result = self.builder(args, **kwargs)
+                if kind == "failed":
+                    return subprocess.CompletedProcess(args, 1, result.stdout, "build refused")
+                if kind == "no-line":
+                    result.stdout = ""
+                if kind == "no-bundles":
+                    for file in Path(args[5]).iterdir():
+                        file.unlink()
+                return result
+            with patch.object(p.subprocess, "run", side_effect=build), self.assertRaises(SystemExit):
+                p.web_prepare(str(tree), str(out))
+            self.assertEqual((out / ".privnet-incomplete").read_text(), "Build incomplete\n")
+
+    def test_setup(self):
+        # Exercise setup's sequencing, persistence and named-output assignment without a node or miner.
+        Path(p.path("network.json")).unlink()
+        key = types.SimpleNamespace(generate=lambda _: None,
+                                    get_pubkey=lambda: types.SimpleNamespace(get_bytes=lambda: bytes.fromhex("02" + "11" * 32)),
+                                    get_bytes=lambda: b"x" * 32)
+        modules = {"test_framework": types.ModuleType("test_framework"),
+                   "test_framework.key": types.SimpleNamespace(ECKey=lambda: key),
+                   "test_framework.wallet_util": types.SimpleNamespace(bytes_to_wif=lambda *args: "secret")}
+        height, counter = [0], [0]
+        def cli(node, *args, **kwargs):
+            method = args[0]
+            if method == "getnewaddress":
+                counter[0] += 1
+                return f"address{counter[0]}"
+            if method == "getdescriptorinfo": return {"checksum": "sum"}
+            if method == "importdescriptors": return [{"success": True}]
+            if method == "-named" and args[1] == "send": return {"txid": "outputs"}
+            if method == "getrawtransaction":
+                return {"vout": [{"n": i, "scriptPubKey": {"address": f"address{i+2}"}} for i in range(5)]}
+            if method == "getblockcount": return height[0]
+            if method == "getconnectioncount": return 1
+        def mine(count, net):
+            self.assertGreaterEqual(count, 0)
+            height[0] += count
+            return height[0]
+        def spend(name):
+            self.assertGreaterEqual(height[0], 130 if name == "m3-drill" else 160)
+            height[0] += 1
+            net = p.network()
+            net["outputs"][name].update(spent=True, height=height[0])
+            p.save_network(net)
+        def prepare(tree, out, net):
+            self.assertEqual(tree, "input-web")
+            self.assertEqual(height[0], 290)
+            return out
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, PRIVNET_M5="1", PRIVNET_H5="300", PRIVNET_WEB_TREE="input-web"), patch.object(p, "cli", side_effect=cli), patch.object(p, "mine", side_effect=mine), patch.object(p, "tripwire", side_effect=spend), patch.object(p, "start_nodes"), patch.object(p, "stop_nodes"), patch.object(p, "start_gate"), patch.object(p, "start_sites") as sites, patch.object(p, "web_prepare", side_effect=prepare), contextlib.redirect_stdout(io.StringIO()):
+            p.setup()
+        net = p.network()
+        self.assertTrue(net["m5"])
+        self.assertEqual(net["mode"], "m5")
+        self.assertEqual((net["h5"], net["v2_first_height"]), (300, 160))
+        self.assertEqual(net["heights"]["p2mr_standing"], 300)
+        self.assertEqual(net["binary_sha256"],
+                         {"bitcoind": hashlib.sha256(b"bitcoind").hexdigest(),
+                          "bitcoin-cli": hashlib.sha256(b"bitcoin-cli").hexdigest(),
+                          "bitcoin-util": hashlib.sha256(b"util").hexdigest()})
+        self.assertEqual(net["sites"], {site: p.path("site") for site in "ABC"})
+        sites.assert_called_once_with(net)
+        for name, outpoint, spent in (("standing-0", "outputs:0", False), ("standing-1", "outputs:2", False),
+                                     ("m3-drill", "outputs:1", True), ("lattice-drill", "outputs:4", os.environ.get("PRIVNET_LATTICE_DRILL") != "keep")):
+            self.assertEqual(net["outputs"][name]["outpoint"], outpoint)
+            self.assertEqual(net["outputs"][name]["spent"], spent)
+        self.assertEqual(height[0], 290)
+
+    def test_setup_keep(self):
+        with patch.dict(os.environ, PRIVNET_LATTICE_DRILL="keep"):
+            self.test_setup()
+
+    def test_sites_use_recorded_tree(self):
+        self.net["sites"] = {site: "/prepared/" + site for site in "ABC"}
+        p.save_network(self.net)
+        with patch.object(p.subprocess, "Popen") as popen, patch.object(p.urllib.request, "urlopen"), patch.object(p, "prepared_tree", return_value="/replacement"), patch.object(p, "stop_sites"), patch("socket.socket") as socket:
+            popen.return_value.pid = 123
+            socket.return_value.__enter__.return_value.connect_ex.return_value = 1
+            p.start_sites(self.net)
+            self.assertEqual(popen.call_count, 3)
+            for site, call in zip("ABC", popen.call_args_list):
+                self.assertIn(repr("/prepared/" + site), call.args[0][3])
+                self.assertEqual(call.kwargs["env"]["PYTHONPATH"], "/prepared/" + site)
+            popen.reset_mock()
+            p.site_restart("A", "/replacement")
+            self.assertEqual(p.network()["sites"]["A"], "/replacement")
+            popen.assert_called_once()
+            self.assertIn(repr("/replacement"), popen.call_args.args[0][3])
+
+    def test_site_environment(self):
+        self.net["sites"] = {site: "/prepared/" + site for site in "ABC"}
+        for site, (node, port) in p.SITES.items():
+            env = p.site_env(site, self.net)
+            self.assertEqual(env["PYTHONPATH"], "/prepared/" + site)
+            self.assertEqual(env["ARK0_RPC_URL"], f"http://127.0.0.1:{p.GATE_RPC if site == 'A' else p.NODES[node]}/")
+            old = p.site_env(site, dict(self.net, m5=False))
+            self.assertEqual(old["ARK0_RPC_URL"], f"http://127.0.0.1:{p.NODES[node]}/")
+            self.assertEqual(old["PYTHONPATH"], p.SITE)
+
+
+if __name__ == "__main__":
+    unittest.main()
