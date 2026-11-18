@@ -145,7 +145,7 @@ def start_sites(net, selected=None):
     for site, (_, port) in SITES.items():
         if selected is not None and site != selected:
             continue
-        tree = net.get("sites", {}).get(site, SITE)
+        tree = net.get("sites", {}).get(site, SITE) if net.get("m5") else SITE
         log = open(path(f"site-{site}.log"), "ab")
         proc = subprocess.Popen([sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {tree!r}); "
                                  "from ark0web import wallet; wallet.main()"],
@@ -214,7 +214,9 @@ def setup():
     h5 = m5_height() if m5 else None
     web_tree = os.environ.get("PRIVNET_WEB_TREE", "")
     if not all((BIN, SRC, web_tree if m5 else SITE, DIR)):
-        die("set PRIVNET_BIN, PRIVNET_SRC, PRIVNET_DIR and PRIVNET_WEB_TREE (M5) or PRIVNET_SITE (M4)")
+        if m5:
+            die("set PRIVNET_BIN, PRIVNET_SRC, PRIVNET_DIR and PRIVNET_WEB_TREE")
+        die("set PRIVNET_BIN, PRIVNET_SRC, PRIVNET_SITE and PRIVNET_DIR")
     if os.path.exists(path("network.json")):
         die(f"{DIR} has a network already")
     os.makedirs(DIR, exist_ok=True)
@@ -537,8 +539,10 @@ def main():
         start_sites(net)
     elif command == "stop":
         stop_sites()
-        stop_gate()
-        stop_nodes(network())
+        net = network()
+        if net.get("m5"):
+            stop_gate()
+        stop_nodes(net)
     elif command == "mine":
         print(mine(int(args[0])))
     elif command == "pay":

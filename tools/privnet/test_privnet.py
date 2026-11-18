@@ -58,6 +58,28 @@ class Harness(unittest.TestCase):
             self.assertFalse(any("standing" in arg for arg in p.node_args("n1", dict(net, rules=False))))
             self.assertFalse(any("standing" in arg for arg in p.cli_args("n1", net)))
 
+    def test_setup_missing_environment(self):
+        for mode in ("", "0", "1"):
+            required = ("BIN", "SRC", "DIR", "WEB_TREE" if mode == "1" else "SITE")
+            for missing in required:
+                with self.subTest(mode=mode, missing=missing):
+                    env = {"PRIVNET_M5": mode, "PRIVNET_H5": "300", "PRIVNET_WEB_TREE": "/web"}
+                    if not mode:
+                        env.pop("PRIVNET_M5")
+                    if missing == "WEB_TREE":
+                        env["PRIVNET_WEB_TREE"] = ""
+                    with patch.dict(os.environ, env, clear=True), contextlib.ExitStack() as stack:
+                        for name in ("BIN", "SRC", "SITE", "DIR"):
+                            stack.enter_context(patch.object(p, name, "" if name == missing else "/present"))
+                        with self.assertRaises(SystemExit) as error:
+                            p.setup()
+                    if mode == "1":
+                        self.assertEqual(str(error.exception),
+                                         "privnet: set PRIVNET_BIN, PRIVNET_SRC, PRIVNET_DIR and PRIVNET_WEB_TREE")
+                    else:
+                        self.assertEqual(str(error.exception),
+                                         "privnet: set PRIVNET_BIN, PRIVNET_SRC, PRIVNET_SITE and PRIVNET_DIR")
+
     def test_heights(self):
         for value in ("179", "2001", "bad"):
             with patch.dict(os.environ, PRIVNET_H5=value), self.assertRaises(SystemExit):
@@ -283,6 +305,54 @@ class Harness(unittest.TestCase):
             self.assertEqual(p.network()["sites"]["A"], "/replacement")
             popen.assert_called_once()
             self.assertIn(repr("/replacement"), popen.call_args.args[0][3])
+
+    def test_m4_sites_ignore_prepared_tree_metadata(self):
+        net = dict(self.net, m5=False, sites={site: "/unexpected/" + site for site in "ABC"})
+        with patch.object(p.subprocess, "Popen") as popen, patch.object(p.urllib.request, "urlopen"):
+            popen.return_value.pid = 123
+            p.start_sites(net)
+        self.assertEqual(popen.call_count, 3)
+        for site, call in zip("ABC", popen.call_args_list):
+            self.assertEqual(call.args[0], [sys.executable, "-I", "-c",
+                             f"import sys; sys.path.insert(0, {p.SITE!r}); "
+                             "from ark0web import wallet; wallet.main()"])
+            self.assertEqual(call.kwargs["env"]["PYTHONPATH"], p.SITE)
+            self.assertEqual(Path(p.path(f"site-{site}.pid")).read_text(), "123")
+            self.assertEqual(Path(p.path(f"site-{site}.log")).read_bytes(), b"")
+
+    def test_m4_stop_leaves_gate_files_alone(self):
+        net = dict(self.net, m5=False)
+        p.save_network(net)
+        Path(p.path("gate.pid")).write_text("123")
+        Path(p.path("gate.log")).write_bytes(b"existing log\n")
+        events = []
+        with patch.object(sys, "argv", ["privnet.py", "stop"]), \
+             patch.object(p, "stop_sites", side_effect=lambda: events.append("sites")), \
+             patch.object(p, "stop_nodes", side_effect=lambda value: events.append(("nodes", value))), \
+             patch.object(p.os, "kill") as kill, contextlib.redirect_stdout(io.StringIO()) as output:
+            p.main()
+        self.assertEqual(events, ["sites", ("nodes", net)])
+        kill.assert_not_called()
+        self.assertEqual(Path(p.path("gate.pid")).read_text(), "123")
+        self.assertEqual(Path(p.path("gate.log")).read_bytes(), b"existing log\n")
+        self.assertEqual(output.getvalue(), "")
+
+    def test_m5_stop_still_stops_gate(self):
+        events = []
+        with patch.object(sys, "argv", ["privnet.py", "stop"]), \
+             patch.object(p, "stop_sites", side_effect=lambda: events.append("sites")), \
+             patch.object(p, "stop_gate", side_effect=lambda: events.append("gate")), \
+             patch.object(p, "stop_nodes", side_effect=lambda net: events.append("nodes")):
+            p.main()
+        self.assertEqual(events, ["sites", "gate", "nodes"])
+
+    def test_original_usage_errors(self):
+        for argv in (["privnet.py"], ["privnet.py", "unknown-command"]):
+            with self.subTest(argv=argv), patch.object(sys, "argv", argv), \
+                 patch.object(p, "network") as network, self.assertRaises(SystemExit) as error:
+                p.main()
+            self.assertEqual(str(error.exception), "privnet: " + p.__doc__)
+            network.assert_not_called()
 
     def test_site_environment(self):
         self.net["sites"] = {site: "/prepared/" + site for site in "ABC"}
