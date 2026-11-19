@@ -189,6 +189,7 @@ struct PendingSend {
     plan: Plan,
     /// The system dialog showed the warnings, so recording may go ahead with them.
     caution: bool,
+    caution_mined: bool,
     sources: Flags,
     /// The payment creates a pq2 output (its change, or the destination is one of the wallet's own pq2
     /// addresses): its lock time is H4T.
@@ -1637,8 +1638,10 @@ pub struct SendPlan {
     /// An earlier payment the wallet doubted has gone out, or may have: none of its coins are usable, or
     /// a payment on its way spends one of them.
     went_out: bool,
+    went_out_mined: bool,
     /// A payment without a clear answer from another address, which this one cannot replace.
     unclear_elsewhere: bool,
+    elsewhere_mined: bool,
     /// Coins of the wallet's are being spent by a payment it has no record of here.
     unrecorded: bool,
     one_source: bool,
@@ -1742,6 +1745,7 @@ async fn plan_payment(state: &AppState, from: Kind, to: String, amount: String) 
     let pending = pending?;
     let earlier = earlier_payments(&sent, &kind_name(from), &coins.spendable, &pending);
     let went_out = earlier.spent || surfaced(&sent);
+    let went_out_unclear = earlier.spent_unclear || surfaced_mempool(&sent);
     let plan = wallet::plan_spend(&account, &earlier.usable, &earlier.required, &destination, amount, chain.lock_time_for(creates_pq2))?;
     let mut id = [0u8; 16];
     getrandom::fill(&mut id).map_err(|_| Failure::new("internal"))?;
@@ -1762,17 +1766,20 @@ async fn plan_payment(state: &AppState, from: Kind, to: String, amount: String) 
         to_self: own.iter().any(|t| t.address == destination.address),
         replaces: earlier.replaces.len(),
         went_out,
+        went_out_mined: went_out && !went_out_unclear,
         unclear_elsewhere: earlier.elsewhere,
+        elsewhere_mined: earlier.elsewhere && !earlier.elsewhere_unclear,
         unrecorded: earlier.unrecorded,
         one_source: flags.one_source,
         sources_disagree: flags.disagree,
         pq2: None,
     };
     let caution = went_out || earlier.elsewhere || earlier.unrecorded;
+    let caution_mined = caution && !(went_out_unclear || earlier.elsewhere_unclear || earlier.unrecorded);
     // The plan is kept only for the wallet and session it was made in.
     state.current(&snapshot)?;
     keep_plan(state, &snapshot, PendingSend {
-        id: view.id.clone(), created: Instant::now(), kind: from, path: account.path, destination, plan, caution, sources: flags,
+        id: view.id.clone(), created: Instant::now(), kind: from, path: account.path, destination, plan, caution, caution_mined, sources: flags,
         creates_pq2, pq2: None, plan_address: view_from_address, rebuild: None,
     })?;
     Ok(view)
@@ -1847,6 +1854,7 @@ async fn plan_pq2_payment_in(state: &AppState, snapshot: Snapshot, address: Stri
     let name = account_name(Kind::Pq2, Some(&address));
     let earlier = earlier_payments(&sent, &name, &coins.spendable, &pending);
     let went_out = earlier.spent || surfaced(&sent);
+    let went_out_unclear = earlier.spent_unclear || surfaced_mempool(&sent);
     // No new address, change included, while a recovery scan is incomplete: only payments without change.
     let book_now = state.edit_book_for(&snapshot, |b| b.clone())?;
     let change_index = book_now.chains[CHANGE_CHAIN as usize].next().filter(|_| chain.pq2_allowed && !book_now.scan_needed);
@@ -1917,7 +1925,9 @@ async fn plan_pq2_payment_in(state: &AppState, snapshot: Snapshot, address: Stri
         to_self: own.iter().any(|t| t.address == destination.address),
         replaces: earlier.replaces.len(),
         went_out,
+        went_out_mined: went_out && !went_out_unclear,
         unclear_elsewhere: earlier.elsewhere,
+        elsewhere_mined: earlier.elsewhere && !earlier.elsewhere_unclear,
         unrecorded: earlier.unrecorded,
         one_source: flags.one_source,
         sources_disagree: flags.disagree,
@@ -1940,10 +1950,11 @@ async fn plan_pq2_payment_in(state: &AppState, snapshot: Snapshot, address: Stri
         }),
     };
     let caution = went_out || earlier.elsewhere || earlier.unrecorded;
+    let caution_mined = caution && !(went_out_unclear || earlier.elsewhere_unclear || earlier.unrecorded);
     // The plan is kept only for the wallet and session it was made in.
     state.current(&snapshot)?;
     keep_plan(state, &snapshot, PendingSend {
-        id: view.id.clone(), created: Instant::now(), kind: Kind::Pq2, path: account.path, destination, plan, caution, sources: flags,
+        id: view.id.clone(), created: Instant::now(), kind: Kind::Pq2, path: account.path, destination, plan, caution, caution_mined, sources: flags,
         creates_pq2,
         pq2: Some(Pq2Pending { chain: chain_index, index, change: change_index.filter(|_| change_used) }),
         plan_address: address,
@@ -2087,6 +2098,7 @@ async fn send_plan<F: Future<Output = bool>>(
         pending.plan.fee,
         pending.plan.change,
         pending.caution,
+        pending.caution_mined,
         pending.sources,
     );
     if !ask(dialog).await {
@@ -2394,6 +2406,7 @@ async fn recheck_payment(state: &AppState, snapshot: &Snapshot, pending: &mut Pe
     let earlier = earlier_payments(&sent, &pending_account(pending), &coins.spendable, &spending);
     pending.sources = flags;
     pending.caution = earlier.spent || earlier.elsewhere || earlier.unrecorded || surfaced(&sent);
+    pending.caution_mined = pending.caution && !earlier.caution_unclear(&sent);
     Ok((account, coins, spending))
 }
 
@@ -2425,6 +2438,9 @@ fn record_allowed(state: &AppState, sent: &[Sent], pending: &PendingSend, coins:
     let earlier = earlier_payments(sent, &pending_account(pending), &coins.spendable, spending);
     let covered = earlier.replaces.iter().all(|txid| sent.iter().any(|s| &s.txid == txid && shared(s)));
     if !covered || (!pending.caution && (earlier.spent || earlier.elsewhere || earlier.unrecorded || surfaced(sent))) {
+        return Err(Failure::new("coins_changed"));
+    }
+    if pending.caution_mined && earlier.caution_unclear(sent) {
         return Err(Failure::new("coins_changed"));
     }
     Ok(())
@@ -2665,6 +2681,10 @@ fn surfaced(sent: &[Sent]) -> bool {
     sent.iter().any(|s| s.doubted && (s.status == "mempool" || (s.status == "confirmed" && !s.proven())))
 }
 
+fn surfaced_mempool(sent: &[Sent]) -> bool {
+    sent.iter().any(|s| s.doubted && s.status == "mempool")
+}
+
 // An unproven confirmation keeps its status for display; the protection treats it as unclear.
 fn unclear(s: &Sent) -> bool {
     s.status == "unknown" || (s.status == "confirmed" && !s.proven())
@@ -2697,9 +2717,11 @@ struct Earlier {
     /// Such a payment with no usable coins left, or with a coin spent by a payment on its way, and no
     /// proven cover: it may still go out, and a new payment may be one more rather than a retry.
     spent: bool,
+    spent_unclear: bool,
     /// Such a payment from another address, or recorded without its coins: the new payment cannot replace
     /// it. It stays one until a payment from its own address covers it.
     elsewhere: bool,
+    elsewhere_unclear: bool,
     /// A coin of the wallet's is being spent by a transaction in the mempool that no record names: a
     /// payment made before the wallet was restored here, or on another device.
     unrecorded: bool,
@@ -2723,7 +2745,7 @@ fn earlier_payments(sent: &[Sent], account: &str, spendable: &[Coin], pending: &
         }
     });
     let spending: HashSet<String> = pending.coins.iter().map(Coin::outpoint).chain(in_flight).collect();
-    let mut e = Earlier { usable: Vec::new(), required: Vec::new(), replaces: Vec::new(), covers: Vec::new(), spent: false, elsewhere: false, unrecorded };
+    let mut e = Earlier { usable: Vec::new(), required: Vec::new(), replaces: Vec::new(), covers: Vec::new(), spent: false, spent_unclear: false, elsewhere: false, elsewhere_unclear: false, unrecorded };
     for s in sent.iter().filter(|s| unclear(s) || refused(s)) {
         if s.outpoints.iter().any(|o| taken.contains(o)) {
             // A proven payment spends one of its coins: it cannot go through.
@@ -2731,9 +2753,12 @@ fn earlier_payments(sent: &[Sent], account: &str, spendable: &[Coin], pending: &
         }
         if account_of(s) != account || s.outpoints.is_empty() {
             e.elsewhere = true;
+            e.elsewhere_unclear |= s.status != "confirmed";
             continue;
         }
-        e.spent |= s.outpoints.iter().any(|o| spending.contains(o));
+        let spending_coin = s.outpoints.iter().any(|o| spending.contains(o));
+        e.spent |= spending_coin;
+        e.spent_unclear |= spending_coin && s.status != "confirmed";
         match usable.iter().filter(|c| s.outpoints.contains(&c.outpoint())).max_by_key(|c| c.sats) {
             Some(coin) => {
                 if !e.required.contains(coin) {
@@ -2742,7 +2767,10 @@ fn earlier_payments(sent: &[Sent], account: &str, spendable: &[Coin], pending: &
                 e.replaces.push(s.txid.clone());
                 e.covers.push(usable.iter().filter(|c| s.outpoints.contains(&c.outpoint())).cloned().collect());
             }
-            None => e.spent = true,
+            None => {
+                e.spent = true;
+                e.spent_unclear |= s.status != "confirmed";
+            }
         }
     }
     e.usable = usable;
@@ -2750,6 +2778,10 @@ fn earlier_payments(sent: &[Sent], account: &str, spendable: &[Coin], pending: &
 }
 
 impl Earlier {
+    fn caution_unclear(&self, sent: &[Sent]) -> bool {
+        self.spent_unclear || self.elsewhere_unclear || self.unrecorded || surfaced_mempool(sent)
+    }
+
     /// The coins to add to `forced` (inputs the payment spends anyway) so that it covers every payment in
     /// `covers`: a payment one of whose coins is already spent is covered; then, one at a time, the coin
     /// shared by the most payments not yet covered, the largest among equals.
@@ -2959,7 +2991,7 @@ async fn run_drill<F: std::future::Future<Output = bool>>(
     let pending = PendingSend {
         id: String::new(), created: Instant::now(), kind: Kind::Mixed, path, destination, plan,
         // The drill dialog does not authorize paying in addition to an earlier uncertain payment.
-        caution: false, sources: flags,
+        caution: false, caution_mined: false, sources: flags,
         creates_pq2: false, pq2: None, plan_address: account.template.address.clone(), rebuild: None,
     };
     if state.generation() != generation {
@@ -3857,6 +3889,36 @@ mod tests {
     }
 
     #[test]
+    fn earlier_payments_track_which_warnings_come_from_unconfirmed_payments() {
+        let spendable = [coin('a', 5_000), coin('b', 9_000)];
+        let spending = paid('3', "mempool", "mldsa44", &['a']);
+        let pending = PendingCoins::default();
+        let flags = |sent: &[Sent], account, coins: &[Coin]| {
+            let e = earlier_payments(sent, account, coins, &pending);
+            (e.spent, e.elsewhere, e.spent_unclear, e.elsewhere_unclear)
+        };
+        for (status, confirmations) in [
+            ("unknown", 0), ("rejected", 0), ("failed", 0),
+            ("confirmed", 1), ("confirmed", 5), ("confirmed", 100),
+        ] {
+            for doubted in [false, true] {
+                let old = Sent { confirmations, doubted, ..paid('1', status, "mldsa44", &['a', 'b']) };
+                let unclear = status != "confirmed";
+                assert_eq!(flags(std::slice::from_ref(&old), "mldsa44", &[]), (true, false, unclear, false));
+                assert_eq!(flags([old.clone(), spending.clone()].as_slice(), "mldsa44", &spendable), (true, false, unclear, false));
+                assert_eq!(flags(std::slice::from_ref(&old), "schnorr", &spendable), (false, true, false, unclear));
+                assert_eq!(flags(std::slice::from_ref(&old), "mldsa44", &spendable), (false, false, false, false));
+            }
+        }
+        let mined = Sent { confirmations: 3, ..paid('1', "confirmed", "mldsa44", &['a']) };
+        let unclear = paid('2', "unknown", "mldsa44", &['b']);
+        for sent in [[mined.clone(), unclear.clone()], [unclear, mined]] {
+            assert_eq!(flags(&sent, "mldsa44", &[]), (true, false, true, false));
+            assert_eq!(flags(&sent, "schnorr", &[]), (false, true, false, true));
+        }
+    }
+
+    #[test]
     fn earlier_payments_shape_a_new_one() {
         const NOW: u64 = 10_000_000;
         let spendable = [coin('a', 5_000), coin('b', 9_000), coin('c', 7_000)];
@@ -3995,7 +4057,7 @@ mod tests {
         assert_eq!(plan.coins, vec![coin('b', 90_000)]);
         let mut pending = PendingSend {
             id: "retry".into(), created: Instant::now(), kind: Kind::Schnorr, path: Path::Schnorr,
-            destination, plan, caution: true, sources: Flags::default(),
+            destination, plan, caution: true, caution_mined: false, sources: Flags::default(),
             creates_pq2: false, pq2: None, plan_address: account.template.address.clone(), rebuild: None,
         };
         let record_for = |p: &PendingSend| Sent {
@@ -4197,7 +4259,7 @@ mod tests {
             let earlier = earlier_payments(&sent, "schnorr", &coins.spendable, &spending);
             assert!(earlier.spent && earlier.unrecorded);
             assert_eq!(earlier.required, vec![Coin { height: 10, ..coin('b', 6_000) }]);
-            let dialog = crate::confirm::payment("en", pending.plan.send, &pending.destination.address, pending.plan.fee, pending.plan.change, pending.caution, pending.sources);
+            let dialog = crate::confirm::payment("en", pending.plan.send, &pending.destination.address, pending.plan.fee, pending.plan.change, pending.caution, pending.caution_mined, pending.sources);
             assert!(dialog.body().contains("an earlier payment"));
             let new = Sent { outpoints: pending.plan.coins.iter().map(Coin::outpoint).collect(), ..paid('3', "submitting", "schnorr", &[]) };
             pending.caution = false;
@@ -4257,7 +4319,7 @@ mod tests {
                 assert!(!view.went_out && !view.unclear_elsewhere && !view.one_source);
                 assert_eq!(view.replaces, 0);
                 assert_eq!(pending.plan.coins, vec![Coin { height: 10, ..coin('c', 90_000) }]);
-                let dialog = crate::confirm::payment("en", pending.plan.send, &pending.destination.address, pending.plan.fee, pending.plan.change, pending.caution, pending.sources);
+                let dialog = crate::confirm::payment("en", pending.plan.send, &pending.destination.address, pending.plan.fee, pending.plan.change, pending.caution, pending.caution_mined, pending.sources);
                 assert!(dialog.body().contains("an earlier payment"));
                 let new = paid('4', "submitting", "schnorr", &['c']);
                 pending.caution = false;
@@ -4934,7 +4996,7 @@ mod tests {
         });
         assert!(view.one_source && pending.sources.one_source);
         assert!(!view.went_out && !view.unclear_elsewhere && !view.unrecorded && !pending.caution);
-        let dialog = crate::confirm::payment("en", pending.plan.send, &pending.destination.address, pending.plan.fee, pending.plan.change, pending.caution, pending.sources);
+        let dialog = crate::confirm::payment("en", pending.plan.send, &pending.destination.address, pending.plan.fee, pending.plan.change, pending.caution, pending.caution_mined, pending.sources);
         assert!(dialog.body().contains("only one node answered"));
         assert!(!dialog.body().contains("an earlier payment"));
         let new = Sent { outpoints: pending.plan.coins.iter().map(Coin::outpoint).collect(), ..paid('3', "submitting", "schnorr", &[]) };
@@ -4976,7 +5038,7 @@ mod tests {
             }).unwrap();
             let (_, coins, spending) = recheck_payment(&state, &state.snapshot().unwrap(), &mut pending).await.unwrap();
             assert!(!pending.caution);
-            let dialog = crate::confirm::payment("en", pending.plan.send, &pending.destination.address, pending.plan.fee, pending.plan.change, pending.caution, pending.sources);
+            let dialog = crate::confirm::payment("en", pending.plan.send, &pending.destination.address, pending.plan.fee, pending.plan.change, pending.caution, pending.caution_mined, pending.sources);
             assert!(!dialog.body().contains("an earlier payment"));
             let new = Sent { outpoints: pending.plan.coins.iter().map(Coin::outpoint).collect(), ..paid('3', "submitting", "schnorr", &[]) };
             record_payment(&state, &pending, &coins, &spending, state.generation(), new).unwrap();
@@ -5015,7 +5077,7 @@ mod tests {
                 if !during_dialog { store::save(&state.sent_path(), &vec![old.clone()]).unwrap(); }
                 let (_, coins, spending) = recheck_payment(&state, &state.snapshot().unwrap(), &mut pending).await.unwrap();
                 assert_eq!(pending.caution, !during_dialog);
-                let dialog = crate::confirm::payment("en", pending.plan.send, &pending.destination.address, pending.plan.fee, pending.plan.change, pending.caution, pending.sources);
+                let dialog = crate::confirm::payment("en", pending.plan.send, &pending.destination.address, pending.plan.fee, pending.plan.change, pending.caution, pending.caution_mined, pending.sources);
                 assert_eq!(dialog.body().contains("an earlier payment"), !during_dialog);
                 if during_dialog { store::save(&state.sent_path(), &vec![old]).unwrap(); }
                 let new = Sent { outpoints: pending.plan.coins.iter().map(Coin::outpoint).collect(), ..paid('3', "submitting", "schnorr", &[]) };
@@ -5028,6 +5090,85 @@ mod tests {
             });
             let count = if during_dialog { 8 } else { 9 };
             assert_eq!((first.join().unwrap().len(), second.join().unwrap().len()), (count, count));
+            std::fs::remove_dir_all(&state.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_review_and_recheck_only_use_mined_wording_for_mined_payments() {
+        use crate::api::tests::{response, serve, utxo};
+        use crate::chain::tests::state as chain_state;
+        use crate::sources::tests::coins;
+
+        const MINED: &str = "Note: an earlier payment is already in a block and the wallet is still checking it; this one would be paid on top of it.";
+        const USUAL: &str = "Note: an earlier payment did not clearly go out and may have gone out after all; this one would be paid on top of it.";
+        let cases: &[(&[&str], bool, bool, [bool; 5])] = &[
+            // Review flags in order: went out, went out mined, elsewhere, elsewhere mined.
+            // The last flag is whether the dialog uses the mined wording.
+            (&["confirmed"], false, false, [true, true, false, false, true]),
+            (&["unknown"], false, false, [true, false, false, false, false]),
+            (&["confirmed", "unknown"], false, false, [true, false, false, false, false]),
+            (&["mempool"], false, false, [true, false, false, false, false]),
+            (&["confirmed", "mempool"], false, false, [true, false, false, false, false]),
+            (&[], false, true, [false, false, false, false, false]),
+            (&["confirmed"], false, true, [true, true, false, false, false]),
+            (&["confirmed"], true, false, [true, true, true, true, true]),
+            (&["unknown"], true, false, [false, false, true, false, false]),
+            (&["confirmed", "unknown"], true, false, [true, true, true, false, false]),
+            (&["mempool"], true, false, [true, false, false, false, false]),
+            (&["confirmed", "mempool"], true, false, [true, false, true, true, false]),
+            (&["confirmed"], true, true, [true, true, true, true, false]),
+        ];
+        for &(statuses, other_address, unrecorded, [went_out, went_out_mined, elsewhere, elsewhere_mined, mined]) in cases {
+            let mut state = test_state("mined-caution");
+            state.open_session(&Secret::new_bip39().unwrap(), state.generation(), true).unwrap();
+            let account = if other_address { "mldsa44" } else { "schnorr" };
+            let sent: Vec<_> = statuses.iter().zip([('1', 'a'), ('2', 'b')]).map(|(&status, (txid, input))| {
+                Sent { doubted: status == "mempool", ..paid(txid, status, account, &[input]) }
+            }).collect();
+            store::save(&state.sent_path(), &sent).unwrap();
+            let mut utxos = vec![utxo('c', 0, 90_000)];
+            if unrecorded {
+                let mut held = utxo('d', 0, 50_000);
+                held["spent_in_mempool"] = serde_json::json!(true);
+                held["spent_by"] = serde_json::json!("4".repeat(64));
+                utxos.push(held);
+            }
+            let mut replies = Vec::new();
+            for _ in 0..2 {
+                replies.extend([
+                    response(200, &chain_state(40_000, false).to_string()),
+                    response(200, &coins(utxos.clone())),
+                ]);
+                for &status in statuses {
+                    replies.push(response(200, &serde_json::json!({"status": status, "confirmations": 3}).to_string()));
+                }
+                replies.extend([response(200, &coins(vec![])), response(200, &coins(vec![]))]);
+            }
+            let request_count = replies.len();
+            let (a, first) = serve(replies.clone());
+            let (b, second) = serve(replies);
+            state.sources = Arc::new(Sources::new(a, b));
+            tauri::async_runtime::block_on(async {
+                let to = state.templates().unwrap().0.address;
+                let view = plan_payment(&state, Kind::Schnorr, to, "0.0001".into()).await.unwrap();
+                let mut pending = guard(&state.pending).take().unwrap();
+                assert_eq!(
+                    (view.went_out, view.went_out_mined, view.unclear_elsewhere, view.elsewhere_mined, view.unrecorded),
+                    (went_out, went_out_mined, elsewhere, elsewhere_mined, unrecorded),
+                    "{statuses:?}, other address: {other_address}, unrecorded: {unrecorded}",
+                );
+                assert!(pending.caution);
+                assert_eq!(pending.caution_mined, mined);
+                // Ensure the recheck recomputes the dialog wording.
+                pending.caution_mined = !mined;
+                recheck_payment(&state, &state.snapshot().unwrap(), &mut pending).await.unwrap();
+                assert!(pending.caution);
+                assert_eq!(pending.caution_mined, mined);
+                let dialog = crate::confirm::payment("en", pending.plan.send, &pending.destination.address, pending.plan.fee, pending.plan.change, pending.caution, pending.caution_mined, pending.sources);
+                assert_eq!((dialog.body().contains(MINED), dialog.body().contains(USUAL)), (mined, !mined));
+            });
+            assert_eq!((first.join().unwrap().len(), second.join().unwrap().len()), (request_count, request_count));
             std::fs::remove_dir_all(&state.dir).unwrap();
         }
     }
@@ -6934,6 +7075,41 @@ mod pq2_tests {
     }
 
     #[test]
+    fn recording_after_the_pq2_mined_warning_uses_the_current_record() {
+        let (w, address) = funded("mined-warning");
+        let old = ml_record(&w, &address, &"71".repeat(32), "confirmed", &[format!("{}:0", "a".repeat(64))]);
+        guard(&w.net.txs).insert(old.txid.clone(), json!({"status": "confirmed", "confirmations": 3}));
+
+        let view = block(plan_pq2_payment(&w.state, address, elsewhere(), "0.001".into(), None, None)).unwrap();
+        assert!(view.went_out && view.went_out_mined);
+        assert!(!view.unclear_elsewhere && !view.elsewhere_mined);
+        let mut pending = guard(&w.state.pending).take().unwrap();
+        assert!(pending.caution && pending.caution_mined);
+        let (_, coins, spending) = block(recheck_payment(&w.state, &w.state.snapshot().unwrap(), &mut pending)).unwrap();
+        assert!(pending.caution && pending.caution_mined);
+        let record = Sent {
+            txid: "72".repeat(32), status: "submitting".into(), confirmations: 0, doubted: false,
+            outpoints: pending.plan.coins.iter().map(Coin::outpoint).collect(),
+            ..old
+        };
+        let generation = w.state.generation();
+        let confirmed: Vec<Sent> = store::load_existing(&w.state.sent_path()).unwrap();
+        record_payment(&w.state, &pending, &coins, &spending, generation, record.clone()).unwrap();
+        assert_eq!(store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap(), vec![record.clone(), confirmed[0].clone()]);
+
+        // Replay the same recording attempt after the earlier payment becomes unknown.
+        store::save(&w.state.sent_path(), &confirmed).unwrap();
+        edit_sent(&w.state, |sent| {
+            sent[0].status = "unknown".into();
+            sent[0].confirmations = 0;
+        }).unwrap();
+        let unknown: Vec<Sent> = store::load_existing(&w.state.sent_path()).unwrap();
+        let err = record_payment(&w.state, &pending, &coins, &spending, generation, record).unwrap_err();
+        assert_eq!(err.code, "coins_changed");
+        assert_eq!(store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap(), unknown);
+    }
+
+    #[test]
     fn pq2_coins_show_their_status_and_spends_take_all_of_them_through_slh_by_default() {
         let (w, address) = funded("status");
         guard(&w.net.incoming).insert(address.clone(), vec![json!({"txid": "f0".repeat(32), "vout": 1, "sats": 1_000})]);
@@ -7630,7 +7806,7 @@ mod pq2_tests {
     fn a_cover_takes_the_coin_shared_by_the_most_payments_then_the_largest() {
         let coin = |c: char, sats: u64| Coin { txid: c.to_string().repeat(64), vout: 0, sats, height: 1 };
         let e = Earlier {
-            usable: Vec::new(), required: Vec::new(), replaces: Vec::new(), spent: false, elsewhere: false, unrecorded: false,
+            usable: Vec::new(), required: Vec::new(), replaces: Vec::new(), spent: false, spent_unclear: false, elsewhere: false, elsewhere_unclear: false, unrecorded: false,
             covers: vec![
                 vec![coin('a', 10), coin('b', 50)],
                 vec![coin('b', 50), coin('c', 90)],

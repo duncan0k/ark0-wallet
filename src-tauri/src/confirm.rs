@@ -199,8 +199,8 @@ pub fn drill(locale: &str, amount: u64, fee: u64) -> Dialog {
     }
 }
 
-/// The confirmation of a payment; `caution` adds that an earlier payment may have gone out after all.
-pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution: bool, sources: Flags) -> Dialog {
+/// The confirmation of a payment, with an optional caution about earlier payments.
+pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution: bool, caution_mined: bool, sources: Flags) -> Dialog {
     let (send, fee, change_text) = (coins(send), coins(fee), coins(change));
     match locale {
         "zh-Hans" => Dialog {
@@ -208,7 +208,8 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
             body: format!(
                 "转出 {send} 测试币\n收款地址：\n{to}\n\n手续费 {fee} 测试币{}。\n\n{}{}{}确认后立即签名并发出，无法撤回。",
                 if change > 0 { format!("，找零 {change_text} 测试币回到你的地址") } else { String::new() },
-                if caution { "注意：之前有转账没能确认发出，它可能已经发出；这一笔会在它之外另行支付。\n\n" } else { "" },
+                if caution && caution_mined { "注意：之前有一笔转账已经打包进区块，钱包还在核对；这一笔会在它之外另行支付。\n\n" }
+                else if caution { "注意：之前有转账没能确认发出，它可能已经发出；这一笔会在它之外另行支付。\n\n" } else { "" },
                 if sources.one_source { "注意：这次只有一个节点回应，没能用另一个节点核对。\n\n" } else { "" },
                 if sources.disagree { "注意：两个节点的回答不一致。\n\n" } else { "" }
             ),
@@ -220,7 +221,8 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
             body: format!(
                 "轉出 {send} 測試幣\n收款地址：\n{to}\n\n手續費 {fee} 測試幣{}。\n\n{}{}{}確認後立即簽章並發出，無法撤回。",
                 if change > 0 { format!("，找零 {change_text} 測試幣回到你的地址") } else { String::new() },
-                if caution { "注意：之前有轉帳沒能確認發出，它可能已經發出；這一筆會在它之外另行支付。\n\n" } else { "" },
+                if caution && caution_mined { "注意：之前有一筆轉帳已經寫入區塊，錢包還在核對；這一筆會在它之外另行支付。\n\n" }
+                else if caution { "注意：之前有轉帳沒能確認發出，它可能已經發出；這一筆會在它之外另行支付。\n\n" } else { "" },
                 if sources.one_source { "注意：這次只有一個節點回應，沒能用另一個節點核對。\n\n" } else { "" },
                 if sources.disagree { "注意：兩個節點的回答不一致。\n\n" } else { "" }
             ),
@@ -232,7 +234,8 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
             body: format!(
                 "{send} テストコインを送金\n送金先アドレス：\n{to}\n\n手数料は {fee} テストコインです{}。\n\n{}{}{}確定すると、すぐに署名して送信され、取り消すことはできません。",
                 if change > 0 { format!("。おつりの {change_text} テストコインはあなたのアドレスに戻ります") } else { String::new() },
-                if caution { "注意：以前の送金が送信されたかどうか確認できませんでしたが、実際には送信されている可能性があります。この送金は、それとは別に支払われます。\n\n" } else { "" },
+                if caution && caution_mined { "注意：以前の送金はすでにブロックに取り込まれており、ウォレットが検証中です。この送金は、それとは別に支払われます。\n\n" }
+                else if caution { "注意：以前の送金が送信されたかどうか確認できませんでしたが、実際には送信されている可能性があります。この送金は、それとは別に支払われます。\n\n" } else { "" },
                 if sources.one_source { "注意：今回は 1 台のノードしか応答しなかったため、もう 1 台のノードと照合できませんでした。\n\n" } else { "" },
                 if sources.disagree { "注意：2 台のノードの回答が一致しません。\n\n" } else { "" }
             ),
@@ -244,7 +247,8 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
             body: format!(
                 "{send} 테스트 코인을 보냅니다\n받는 주소:\n{to}\n\n수수료는 {fee} 테스트 코인입니다{}.\n\n{}{}{}확인하면 바로 서명해 보내며, 되돌릴 수 없습니다.",
                 if change > 0 { format!(". 잔돈 {change_text} 테스트 코인은 내 주소로 돌아옵니다") } else { String::new() },
-                if caution { "주의: 전송 여부가 확인되지 않은 이전 송금이 있으며, 그 송금은 실제로 이미 전송되었을 수 있습니다. 이번 송금은 그 송금에 더해 따로 지급됩니다.\n\n" } else { "" },
+                if caution && caution_mined { "주의: 이전 송금은 이미 블록에 포함되었으며 지갑이 아직 검증 중입니다. 이번 송금은 그 송금에 더해 따로 지급됩니다.\n\n" }
+                else if caution { "주의: 전송 여부가 확인되지 않은 이전 송금이 있으며, 그 송금은 실제로 이미 전송되었을 수 있습니다. 이번 송금은 그 송금에 더해 따로 지급됩니다.\n\n" } else { "" },
                 if sources.one_source { "주의: 이번에는 노드 하나만 응답해서, 다른 노드와 대조하지 못했습니다.\n\n" } else { "" },
                 if sources.disagree { "주의: 두 노드의 답이 서로 다릅니다.\n\n" } else { "" }
             ),
@@ -256,7 +260,8 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
             body: format!(
                 "Сумма перевода в тестовых монетах: {send}\nАдрес получателя:\n{to}\n\nКомиссия в тестовых монетах: {fee}{}.\n\n{}{}{}После подтверждения перевод будет сразу подписан и отправлен; отменить его будет нельзя.",
                 if change > 0 { format!("; сдача, которая вернётся на ваш адрес: {change_text}") } else { String::new() },
-                if caution { "Внимание: отправку более раннего перевода не удалось подтвердить, и, возможно, он всё-таки ушёл; этот перевод не заменит его, а уйдёт в дополнение к нему.\n\n" } else { "" },
+                if caution && caution_mined { "Внимание: более ранний перевод уже включён в блок, и кошелёк ещё проверяет его; этот перевод уйдёт в дополнение к нему.\n\n" }
+                else if caution { "Внимание: отправку более раннего перевода не удалось подтвердить, и, возможно, он всё-таки ушёл; этот перевод не заменит его, а уйдёт в дополнение к нему.\n\n" } else { "" },
                 if sources.one_source { "Внимание: в этот раз ответил только один узел, поэтому ничего не удалось сверить со вторым.\n\n" } else { "" },
                 if sources.disagree { "Внимание: ответы двух узлов расходятся.\n\n" } else { "" }
             ),
@@ -268,7 +273,8 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
             body: format!(
                 "Cantidad a enviar en monedas de prueba: {send}\nDirección de destino:\n{to}\n\nComisión en monedas de prueba: {fee}{}.\n\n{}{}{}Al confirmar, se firmará y se enviará de inmediato, y no se podrá deshacer.",
                 if change > 0 { format!("; cambio que vuelve a tu dirección: {change_text}") } else { String::new() },
-                if caution { "Atención: una transferencia anterior no se pudo confirmar como enviada, pero puede que sí haya salido; esta se pagaría además de aquella.\n\n" } else { "" },
+                if caution && caution_mined { "Atención: una transferencia anterior ya está en un bloque y la billetera aún la comprueba; esta se pagaría además de aquella.\n\n" }
+                else if caution { "Atención: una transferencia anterior no se pudo confirmar como enviada, pero puede que sí haya salido; esta se pagaría además de aquella.\n\n" } else { "" },
                 if sources.one_source { "Atención: esta vez solo respondió un nodo, así que nada se pudo contrastar con el otro.\n\n" } else { "" },
                 if sources.disagree { "Atención: las respuestas de los dos nodos no coinciden.\n\n" } else { "" }
             ),
@@ -280,7 +286,8 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
             body: format!(
                 "Send {send} test coins\nto\n{to}\n\nFee {fee} test coins{}.\n\n{}{}{}Once confirmed it is signed and sent, and cannot be undone.",
                 if change > 0 { format!("; {change_text} test coins come back to your address as change") } else { String::new() },
-                if caution { "Note: an earlier payment did not clearly go out and may have gone out after all; this one would be paid on top of it.\n\n" } else { "" },
+                if caution && caution_mined { "Note: an earlier payment is already in a block and the wallet is still checking it; this one would be paid on top of it.\n\n" }
+                else if caution { "Note: an earlier payment did not clearly go out and may have gone out after all; this one would be paid on top of it.\n\n" } else { "" },
                 if sources.one_source { "Note: only one node answered, so nothing was checked against the other.\n\n" } else { "" },
                 if sources.disagree { "Note: the two nodes disagree.\n\n" } else { "" }
             ),
@@ -514,10 +521,10 @@ mod tests {
             assert_eq!(locale(code, Some("zh-Hans")), code);
             assert_eq!(locale("auto", Some(code)), code);
         }
-        let d = payment("zh-Hans", 10_000_000, "tb1zexample", 2_090, 0, false, Flags::default());
+        let d = payment("zh-Hans", 10_000_000, "tb1zexample", 2_090, 0, false, false, Flags::default());
         assert!(d.body.contains("0.1 测试币") && d.body.contains("tb1zexample") && !d.body.contains("找零") && !d.body.contains("注意"));
-        assert!(payment("en", 1, "x", 1, 5, false, Flags::default()).body.contains("change"));
-        assert!(payment("zh-Hant", 1, "x", 1, 0, true, Flags::default()).body.contains("注意"));
+        assert!(payment("en", 1, "x", 1, 5, false, false, Flags::default()).body.contains("change"));
+        assert!(payment("zh-Hant", 1, "x", 1, 0, true, false, Flags::default()).body.contains("注意"));
     }
 
     #[test]
@@ -534,7 +541,7 @@ mod tests {
             for one_source in [false, true] {
                 for sources_disagree in [false, true] {
                     let flags = Flags { one_source, disagree: sources_disagree };
-                    let dialog = payment(locale, 1, "tb1ztest", 2, 0, false, flags);
+                    let dialog = payment(locale, 1, "tb1ztest", 2, 0, false, false, flags);
                     assert_eq!(dialog.body.contains(one), one_source);
                     assert_eq!(dialog.body.contains(disagree), sources_disagree);
                     assert!(!dialog.body.contains(earlier));
@@ -550,13 +557,14 @@ mod tests {
 
     #[test]
     fn payment_dialogs_in_each_language_with_and_without_change_and_with_each_note() {
-        for (locale, plain, with_change, closing, caution, one, disagree) in [
+        for (locale, plain, with_change, closing, caution, mined, one, disagree) in [
             (
                 "zh-Hans",
                 "转出 1.5 测试币\n收款地址：\ntb1ztest\n\n手续费 0.0000209 测试币。\n\n确认后立即签名并发出，无法撤回。",
                 "转出 1.5 测试币\n收款地址：\ntb1ztest\n\n手续费 0.0000209 测试币，找零 0.3 测试币回到你的地址。\n\n确认后立即签名并发出，无法撤回。",
                 "确认后立即",
                 "注意：之前有转账没能确认发出，它可能已经发出；这一笔会在它之外另行支付。",
+                "注意：之前有一笔转账已经打包进区块，钱包还在核对；这一笔会在它之外另行支付。",
                 "注意：这次只有一个节点回应，没能用另一个节点核对。",
                 "注意：两个节点的回答不一致。",
             ),
@@ -566,6 +574,7 @@ mod tests {
                 "轉出 1.5 測試幣\n收款地址：\ntb1ztest\n\n手續費 0.0000209 測試幣，找零 0.3 測試幣回到你的地址。\n\n確認後立即簽章並發出，無法撤回。",
                 "確認後立即",
                 "注意：之前有轉帳沒能確認發出，它可能已經發出；這一筆會在它之外另行支付。",
+                "注意：之前有一筆轉帳已經寫入區塊，錢包還在核對；這一筆會在它之外另行支付。",
                 "注意：這次只有一個節點回應，沒能用另一個節點核對。",
                 "注意：兩個節點的回答不一致。",
             ),
@@ -575,6 +584,7 @@ mod tests {
                 "Send 1.5 test coins\nto\ntb1ztest\n\nFee 0.0000209 test coins; 0.3 test coins come back to your address as change.\n\nOnce confirmed it is signed and sent, and cannot be undone.",
                 "Once confirmed",
                 "Note: an earlier payment did not clearly go out and may have gone out after all; this one would be paid on top of it.",
+                "Note: an earlier payment is already in a block and the wallet is still checking it; this one would be paid on top of it.",
                 "Note: only one node answered, so nothing was checked against the other.",
                 "Note: the two nodes disagree.",
             ),
@@ -584,6 +594,7 @@ mod tests {
                 "1.5 テストコインを送金\n送金先アドレス：\ntb1ztest\n\n手数料は 0.0000209 テストコインです。おつりの 0.3 テストコインはあなたのアドレスに戻ります。\n\n確定すると、すぐに署名して送信され、取り消すことはできません。",
                 "確定すると",
                 "注意：以前の送金が送信されたかどうか確認できませんでしたが、実際には送信されている可能性があります。この送金は、それとは別に支払われます。",
+                "注意：以前の送金はすでにブロックに取り込まれており、ウォレットが検証中です。この送金は、それとは別に支払われます。",
                 "注意：今回は 1 台のノードしか応答しなかったため、もう 1 台のノードと照合できませんでした。",
                 "注意：2 台のノードの回答が一致しません。",
             ),
@@ -593,6 +604,7 @@ mod tests {
                 "1.5 테스트 코인을 보냅니다\n받는 주소:\ntb1ztest\n\n수수료는 0.0000209 테스트 코인입니다. 잔돈 0.3 테스트 코인은 내 주소로 돌아옵니다.\n\n확인하면 바로 서명해 보내며, 되돌릴 수 없습니다.",
                 "확인하면 바로",
                 "주의: 전송 여부가 확인되지 않은 이전 송금이 있으며, 그 송금은 실제로 이미 전송되었을 수 있습니다. 이번 송금은 그 송금에 더해 따로 지급됩니다.",
+                "주의: 이전 송금은 이미 블록에 포함되었으며 지갑이 아직 검증 중입니다. 이번 송금은 그 송금에 더해 따로 지급됩니다.",
                 "주의: 이번에는 노드 하나만 응답해서, 다른 노드와 대조하지 못했습니다.",
                 "주의: 두 노드의 답이 서로 다릅니다.",
             ),
@@ -602,6 +614,7 @@ mod tests {
                 "Сумма перевода в тестовых монетах: 1.5\nАдрес получателя:\ntb1ztest\n\nКомиссия в тестовых монетах: 0.0000209; сдача, которая вернётся на ваш адрес: 0.3.\n\nПосле подтверждения перевод будет сразу подписан и отправлен; отменить его будет нельзя.",
                 "После подтверждения",
                 "Внимание: отправку более раннего перевода не удалось подтвердить, и, возможно, он всё-таки ушёл; этот перевод не заменит его, а уйдёт в дополнение к нему.",
+                "Внимание: более ранний перевод уже включён в блок, и кошелёк ещё проверяет его; этот перевод уйдёт в дополнение к нему.",
                 "Внимание: в этот раз ответил только один узел, поэтому ничего не удалось сверить со вторым.",
                 "Внимание: ответы двух узлов расходятся.",
             ),
@@ -611,6 +624,7 @@ mod tests {
                 "Cantidad a enviar en monedas de prueba: 1.5\nDirección de destino:\ntb1ztest\n\nComisión en monedas de prueba: 0.0000209; cambio que vuelve a tu dirección: 0.3.\n\nAl confirmar, se firmará y se enviará de inmediato, y no se podrá deshacer.",
                 "Al confirmar",
                 "Atención: una transferencia anterior no se pudo confirmar como enviada, pero puede que sí haya salido; esta se pagaría además de aquella.",
+                "Atención: una transferencia anterior ya está en un bloque y la billetera aún la comprueba; esta se pagaría además de aquella.",
                 "Atención: esta vez solo respondió un nodo, así que nada se pudo contrastar con el otro.",
                 "Atención: las respuestas de los dos nodos no coinciden.",
             ),
@@ -620,16 +634,19 @@ mod tests {
                 let notes: String = notes.iter().map(|n| format!("{n}\n\n")).collect();
                 plain.replacen(closing, &format!("{notes}{closing}"), 1)
             };
-            let body = |change, caution, one_source, disagree| {
+            let body_with_mined = |change, caution, caution_mined, one_source, disagree| {
                 let flags = Flags { one_source, disagree };
-                payment(locale, 150_000_000, "tb1ztest", 2_090, change, caution, flags).body
+                payment(locale, 150_000_000, "tb1ztest", 2_090, change, caution, caution_mined, flags).body
             };
+            let body = |change, caution, one_source, disagree| body_with_mined(change, caution, false, one_source, disagree);
             assert_eq!(body(0, false, false, false), plain);
             assert_eq!(body(30_000_000, false, false, false), with_change);
             assert_eq!(body(0, true, false, false), noted(&[caution]));
             assert_eq!(body(0, false, true, false), noted(&[one]));
             assert_eq!(body(0, false, false, true), noted(&[disagree]));
             assert_eq!(body(0, true, true, true), noted(&[caution, one, disagree]));
+            assert_eq!(body_with_mined(0, true, true, false, false), noted(&[mined]), "{locale}");
+            assert_eq!(body_with_mined(0, false, true, false, false), plain, "{locale}");
         }
     }
 
@@ -640,7 +657,7 @@ mod tests {
             recovery("en", false).title,
             recovery("en", true).title,
             drill("en", 1, 1).title,
-            payment("en", 1, "x", 1, 0, false, flags).title,
+            payment("en", 1, "x", 1, 0, false, false, flags).title,
             removal("en").title,
             password_change("en").title,
         ];
@@ -649,7 +666,7 @@ mod tests {
                 recovery(locale, false),
                 recovery(locale, true),
                 drill(locale, 1, 1),
-                payment(locale, 1, "x", 1, 0, false, flags),
+                payment(locale, 1, "x", 1, 0, false, false, flags),
                 removal(locale),
                 password_change(locale),
             ];
@@ -745,7 +762,7 @@ mod tests {
             ),
         ] {
             for change in [0, 5] {
-                let dialog = payment(locale, 1, "x", 1, change, true, Flags::default());
+                let dialog = payment(locale, 1, "x", 1, change, true, false, Flags::default());
                 assert_eq!(
                     (dialog.title, dialog.ok, dialog.cancel),
                     (title, ok, cancel)
