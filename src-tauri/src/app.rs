@@ -2440,7 +2440,7 @@ fn record_allowed(state: &AppState, sent: &[Sent], pending: &PendingSend, coins:
     if !covered || (!pending.caution && (earlier.spent || earlier.elsewhere || earlier.unrecorded || surfaced(sent))) {
         return Err(Failure::new("coins_changed"));
     }
-    if pending.caution_mined && earlier.caution_unclear(sent) {
+    if pending.caution_mined && (earlier.spent_unclear || earlier.elsewhere_unclear || surfaced_mempool(sent)) {
         return Err(Failure::new("coins_changed"));
     }
     Ok(())
@@ -7077,7 +7077,8 @@ mod pq2_tests {
     #[test]
     fn recording_after_the_pq2_mined_warning_uses_the_current_record() {
         let (w, address) = funded("mined-warning");
-        let old = ml_record(&w, &address, &"71".repeat(32), "confirmed", &[format!("{}:0", "a".repeat(64))]);
+        let old = ml_record(&w, &address, &"7".repeat(64), "confirmed", &[format!("{}:0", "a".repeat(64))]);
+        guard(&w.net.utxos).get_mut(&address).unwrap().push(held_by('a', 0, 50_000, '7'));
         guard(&w.net.txs).insert(old.txid.clone(), json!({"status": "confirmed", "confirmations": 3}));
 
         let view = block(plan_pq2_payment(&w.state, address, elsewhere(), "0.001".into(), None, None)).unwrap();
@@ -7097,16 +7098,40 @@ mod pq2_tests {
         record_payment(&w.state, &pending, &coins, &spending, generation, record.clone()).unwrap();
         assert_eq!(store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap(), vec![record.clone(), confirmed[0].clone()]);
 
-        // Replay the same recording attempt after the earlier payment becomes unknown.
-        store::save(&w.state.sent_path(), &confirmed).unwrap();
-        edit_sent(&w.state, |sent| {
-            sent[0].status = "unknown".into();
-            sent[0].confirmations = 0;
-        }).unwrap();
-        let unknown: Vec<Sent> = store::load_existing(&w.state.sent_path()).unwrap();
-        let err = record_payment(&w.state, &pending, &coins, &spending, generation, record).unwrap_err();
-        assert_eq!(err.code, "coins_changed");
-        assert_eq!(store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap(), unknown);
+        // Replay with the same coin snapshot and the earlier record gone from disk.
+        let empty: Vec<Sent> = Vec::new();
+        store::save(&w.state.sent_path(), &empty).unwrap();
+        assert!(earlier_payments(&empty, &pending_account(&pending), &coins.spendable, &spending).unrecorded);
+        record_payment(&w.state, &pending, &coins, &spending, generation, record.clone()).unwrap();
+        assert_eq!(store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap(), vec![record.clone()]);
+
+        for status in ["unknown", "rejected", "failed", "mempool"] {
+            let mut prior = confirmed[0].clone();
+            prior.status = status.into();
+            prior.confirmations = 0;
+            if status == "rejected" {
+                prior.from = "schnorr".into();
+                prior.address.clear();
+            }
+            let sent = vec![prior];
+            store::save(&w.state.sent_path(), &sent).unwrap();
+            let err = record_payment(&w.state, &pending, &coins, &spending, generation, record.clone()).unwrap_err();
+            assert_eq!(err.code, "coins_changed", "{status}");
+            assert_eq!(store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap(), sent, "{status}");
+        }
+
+        // The earlier payment is unclear and the new payment covers it with a shared input.
+        let mut prior = confirmed[0].clone();
+        prior.status = "unknown".into();
+        prior.confirmations = 0;
+        prior.outpoints.push(record.outpoints[0].clone());
+        guard(&w.net.txs).insert(prior.txid.clone(), json!({"status": "unknown"}));
+        store::save(&w.state.sent_path(), &vec![prior]).unwrap();
+        let (_, coins, spending) = block(recheck_payment(&w.state, &w.state.snapshot().unwrap(), &mut pending)).unwrap();
+        assert!(pending.caution && !pending.caution_mined);
+        let sent: Vec<Sent> = store::load_existing(&w.state.sent_path()).unwrap();
+        record_payment(&w.state, &pending, &coins, &spending, generation, record.clone()).unwrap();
+        assert_eq!(store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap(), vec![record, sent[0].clone()]);
     }
 
     #[test]
