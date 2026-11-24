@@ -1046,6 +1046,30 @@ pub(crate) mod tests {
             sample_at(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/pqblock/privnet").join(name), kind).unwrap()
         }
 
+        #[test]
+        fn private_chain_samples() {
+            sample("landed/control-2394", SampleKind::Payment(Ok(6)));
+            sample("landed/after-h5-2413", SampleKind::Payment(Ok(6)));
+            sample("landed/cross-land-2794", SampleKind::Payment(Ok(6)));
+            sample("landed/cross-land-2795", SampleKind::Payment(Ok(6)));
+            sample("landed/cross-land-2796", SampleKind::Payment(Ok(6)));
+            sample("landed/cross-land-2797", SampleKind::Payment(Ok(6)));
+            sample("landed/cross-land-2798", SampleKind::Payment(Ok(6)));
+            sample("landed/cross-land-2799", SampleKind::Payment(Ok(6)));
+            sample("landed/after-land-fund-2804", SampleKind::Payment(Ok(6)));
+            sample("landed/after-land-spend-2805", SampleKind::Payment(Ok(6)));
+            sample("landed/land-pair", SampleKind::Pair);
+            sample("landed/badblock-other-land-key-000002887ffd", SampleKind::Rejected(ProofError::Signature));
+            sample("landed/badblock-flipped-new-00000056b102", SampleKind::Rejected(ProofError::Signature));
+            sample("lapsed/after-h5-3511", SampleKind::Payment(Ok(6)));
+            sample("lapsed/cross-void-3894", SampleKind::Payment(Ok(6)));
+            sample("lapsed/cross-void-3895", SampleKind::Payment(Ok(6)));
+            sample("lapsed/cross-void-3896", SampleKind::Payment(Ok(6)));
+            sample("lapsed/cross-void-3897", SampleKind::Payment(Ok(6)));
+            sample("lapsed/cross-void-3898", SampleKind::Payment(Ok(6)));
+            sample("lapsed/cross-void-3899", SampleKind::Payment(Ok(6)));
+        }
+
         fn sample_at(dir: &Path, kind: SampleKind) -> Result<crate::net::Network, String> {
             let network = crate::net::privnet::parse(&read_json(&dir.join("privnet.json"))?)?;
             let mut names = entries(&dir.join("keys"))?.into_iter()
