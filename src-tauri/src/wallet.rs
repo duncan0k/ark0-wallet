@@ -4,14 +4,18 @@
 //! checked here before the transaction leaves.
 use crate::api::Coin;
 use crate::keys::{KeyError, Keys, Pq2Keys};
+use crate::keys_v2::{self, Position, Roots, Template as V2Template};
+use crate::{mldsa, slhdsa};
 use crate::p2mr::{
     Destination, Kind, Leaf, Path, Template, MLDSA44_KEY_VERSION, MLDSA44_SIGNATURE_CHUNKS, SCHNORR_KEY_VERSION, SLHDSA128S_KEY_VERSION,
-    SLHDSA128S_SIGNATURE_CHUNKS,
+    V2Tree, MLDSA44_CONTEXT, SLHDSA128S_CONTEXT, SLHDSA128S_SIGNATURE_CHUNKS,
 };
 use crate::tx::{
     display_hex, mldsa44_witness, schnorr_witness, script_path_sighash, slhdsa128s_witness, OutPoint, Sizes, Transaction, TxIn, TxOut, SEQUENCE,
 };
 use serde::Serialize;
+use std::sync::Arc;
+use zeroize::Zeroizing;
 
 /// Ark-0 has no fee market; the joining guide pays 2 as well.
 pub const FEE_RATE: u64 = 2;
@@ -19,6 +23,7 @@ pub const FEE_RATE: u64 = 2;
 pub const MAX_TX_BYTES: usize = 100_000;
 /// Change smaller than this is left to the fee instead.
 pub const CHANGE_DUST: u64 = 330;
+const MAX_E4_INPUTS: usize = 12;
 
 /// One of the wallet's addresses, with the leaf its spends take.
 #[derive(Clone, Debug)]
@@ -133,7 +138,7 @@ pub fn plan_spend(
     plan_spend_to(account, coins, required, destination, amount, lock_time, Some(&account.template.script_pubkey))
 }
 
-/// `plan_spend` with the change going to `change` (a pq2 spend's change goes to a fresh pq2 address), or
+/// `plan_spend` with the change going to `change`, or
 /// with no change output at all when `change` is None: whatever is left over then goes to the fee, and
 /// a payment that would need change worth keeping is refused (`NeedsChange`).
 pub fn plan_spend_to(
@@ -221,6 +226,164 @@ pub fn plan_spend_to(
     }
 }
 
+/// One version 2 coin and the public data for the leaf that will spend it.
+#[derive(Clone, Debug)]
+pub struct V2Input {
+    pub coin: Coin,
+    pub chain: u32,
+    pub index: u32,
+    pub tree: Arc<V2Tree>,
+    pub path: Path,
+}
+
+impl V2Input {
+    pub fn witness_size(&self) -> usize {
+        let leaf = self.tree.leaf(self.path).expect("a leaf of the input's template");
+        witness_size(self.path, leaf.script.len(), leaf.control_block.len())
+    }
+
+    fn fallback_witness_size(&self) -> usize {
+        if self.tree.template == V2Template::E4Hybrid3 {
+            let leaf = &self.tree.slhdsa128s_leaf;
+            witness_size(Path::Slhdsa128s, leaf.script.len(), leaf.control_block.len())
+        } else {
+            self.witness_size()
+        }
+    }
+}
+
+/// Serialized witness: the element count, then each element with its CompactSize length.
+pub fn witness_size(path: Path, script: usize, control: usize) -> usize {
+    let element = |n: usize| if n < 0xfd { 1 + n } else { 3 + n };
+    let chunks: &[usize] = match path {
+        Path::Schnorr => &[64],
+        Path::Mldsa44 => &MLDSA44_SIGNATURE_CHUNKS,
+        Path::Slhdsa128s => &SLHDSA128S_SIGNATURE_CHUNKS,
+    };
+    1 + chunks.iter().map(|&n| element(n)).sum::<usize>() + element(script) + element(control)
+}
+
+/// A trial always has a witness and fewer than 253 inputs (even the smallest template in a plan
+/// takes more than 3,700 bytes with its fallback witness). Each stripped input adds 41 bytes.
+fn v2_sizes(outputs_size: usize, inputs: usize, witness_size: usize) -> Sizes {
+    let base = outputs_size + 41 * inputs;
+    let size = base + 2 + witness_size;
+    let weight = base * 3 + size;
+    Sizes { size, base, weight, vsize: weight.div_ceil(4) }
+}
+
+/// Selects version 2 inputs, measuring their own leaves for the fee and every hybrid input at
+/// SLH1 for admission. Returns the public inputs in transaction order and the fallback size.
+pub fn plan_v2_spend(
+    candidates: &[V2Input],
+    required: &[Coin],
+    destination: &Destination,
+    amount: Amount,
+    lock_time: u32,
+    change: Option<&[u8]>,
+) -> Result<(Plan, Vec<V2Input>, usize), PlanError> {
+    if required.iter().any(|coin| !candidates.iter().any(|input| input.coin == *coin)) {
+        return Err(PlanError::TooLarge);
+    }
+    if candidates.is_empty() {
+        return Err(PlanError::NoCoins);
+    }
+    if matches!(amount, Amount::Sats(sats) if sats < destination.dust) {
+        return Err(PlanError::BelowDust);
+    }
+    let mut sorted: Vec<&V2Input> = candidates.iter().collect();
+    sorted.sort_by(|a, b| {
+        let (a, b) = (&a.coin, &b.coin);
+        (!required.contains(a)).cmp(&!required.contains(b))
+            .then_with(|| b.sats.cmp(&a.sats))
+            .then_with(|| a.txid.cmp(&b.txid))
+            .then_with(|| a.vout.cmp(&b.vout))
+    });
+    let must = sorted.iter().take_while(|input| required.contains(&input.coin)).count();
+    let pay = |sats| (sats, destination.script_pubkey.clone());
+    // All version 2 change scripts have 34 bytes. Even without an available address, measure the
+    // real shape to decide whether the remainder is worth keeping.
+    let back = |sats| (sats, change.unwrap_or(&[0; 34]).to_vec());
+    let whole_base = unsigned_transaction(&[], &[pay(0)], lock_time).encode(false).len();
+    let split_base = unsigned_transaction(&[], &[pay(0), back(0)], lock_time).encode(false).len();
+    let mut chosen: Vec<&V2Input> = Vec::new();
+    let mut total = 0;
+    let mut actual_witness = 0;
+    let mut fallback_witness = 0;
+    let mut hybrids = 0;
+    let mut skipped = false;
+    let mut needs_change = false;
+    let make_plan = |chosen: Vec<&V2Input>, send, change, fee, sizes, fallback, left| {
+        let mut outputs = vec![pay(send)];
+        if change > 0 {
+            outputs.push(back(change));
+        }
+        let coins = chosen.iter().map(|i| i.coin.clone()).collect();
+        let inputs = chosen.into_iter().cloned().collect();
+        (Plan { coins, outputs, send, change, fee, sizes, left, lock_time }, inputs, fallback)
+    };
+    for input in sorted {
+        let n = chosen.len() + 1;
+        let next_hybrids = hybrids + (input.tree.template == V2Template::E4Hybrid3) as usize;
+        let next_fallback = fallback_witness + input.fallback_witness_size();
+        let fallback = v2_sizes(whole_base, n, next_fallback).size;
+        let must_spend = required.contains(&input.coin);
+        if next_hybrids > MAX_E4_INPUTS || fallback > MAX_TX_BYTES {
+            if must_spend {
+                return Err(PlanError::TooLarge);
+            }
+            skipped = true;
+            continue;
+        }
+        let next_total = total + input.coin.sats;
+        let next_actual = actual_witness + input.witness_size();
+        if let Amount::Sats(send) = amount {
+            if n >= must {
+                let split = v2_sizes(split_base, n, next_actual);
+                let change_fee = fee_of(&split);
+                if let Some(left) = next_total.checked_sub(send + change_fee).filter(|c| *c >= CHANGE_DUST) {
+                    let split_fallback = v2_sizes(split_base, n, next_fallback).size;
+                    if split_fallback > MAX_TX_BYTES {
+                        if must_spend {
+                            return Err(PlanError::TooLarge);
+                        }
+                        skipped = true;
+                        continue;
+                    }
+                    if change.is_some() {
+                        chosen.push(input);
+                        return Ok(make_plan(chosen, send, left, change_fee, split, split_fallback, 0));
+                    }
+                    needs_change = true;
+                } else {
+                    let whole = v2_sizes(whole_base, n, next_actual);
+                    if !needs_change && next_total >= send + fee_of(&whole) {
+                        chosen.push(input);
+                        return Ok(make_plan(chosen, send, 0, next_total - send, whole, fallback, 0));
+                    }
+                }
+            }
+        }
+        chosen.push(input);
+        total = next_total;
+        actual_witness = next_actual;
+        fallback_witness = next_fallback;
+        hybrids = next_hybrids;
+    }
+    if chosen.len() < must || chosen.is_empty() {
+        return Err(PlanError::TooLarge);
+    }
+    if amount == Amount::All {
+        let sizes = v2_sizes(whole_base, chosen.len(), actual_witness);
+        let fee = fee_of(&sizes);
+        let send = total.checked_sub(fee).filter(|s| *s >= destination.dust).ok_or(PlanError::BelowDust)?;
+        let fallback = v2_sizes(whole_base, chosen.len(), fallback_witness).size;
+        let left = candidates.len() - chosen.len();
+        return Ok(make_plan(chosen, send, 0, fee, sizes, fallback, left));
+    }
+    Err(if needs_change { PlanError::NeedsChange } else if skipped { PlanError::TooLarge } else { PlanError::Insufficient })
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Signed {
     pub hex: String,
@@ -233,6 +396,7 @@ pub struct Signed {
 #[serde(rename_all = "snake_case")]
 pub enum SignError {
     Key(KeyError),
+    V2Derivation,
     /// The signed transaction is not the size its fee was set for, or the fee is not the plan's.
     Mismatch,
 }
@@ -302,6 +466,76 @@ pub fn sign_pq2_plan(plan: &Plan, account: &Account, keys: &Pq2Keys) -> Result<S
     finish(plan, tx)
 }
 
+/// Signs each version 2 input from its position and checks the signed transaction against the plan.
+pub fn sign_v2_plan(plan: &Plan, inputs: &[V2Input], roots: &Roots) -> Result<Signed, SignError> {
+    if inputs.is_empty() || !inputs.iter().map(|i| &i.coin).eq(&plan.coins)
+        || inputs.iter().filter(|i| i.tree.template == V2Template::E4Hybrid3).count() > MAX_E4_INPUTS
+    {
+        return Err(SignError::Mismatch);
+    }
+    if inputs.iter().any(|i| i.tree.leaf(i.path).is_none()) {
+        return Err(SignError::Mismatch);
+    }
+    let mut tx = unsigned_transaction(&plan.coins, &plan.outputs, plan.lock_time);
+    let fallback = tx.encode(false).len() + 2 + inputs.iter().map(V2Input::fallback_witness_size).sum::<usize>();
+    if fallback > MAX_TX_BYTES {
+        return Err(SignError::Mismatch);
+    }
+    let spent: Vec<TxOut> = inputs.iter().map(|i| TxOut {
+        sats: i.coin.sats,
+        script_pubkey: i.tree.script_pubkey.clone(),
+    }).collect();
+    for (index, input) in inputs.iter().enumerate() {
+        let position = Position::new(input.tree.template, i64::from(input.chain), i64::from(input.index))
+            .map_err(|_| SignError::Mismatch)?;
+        let tree = keys_v2::tree(roots, position).map_err(|_| SignError::V2Derivation)?;
+        let leaf = tree.leaf(input.path).ok_or(SignError::Mismatch)?;
+        if tree.script_pubkey != input.tree.script_pubkey || tree.address != input.tree.address
+            || Some(leaf) != input.tree.leaf(input.path)
+        {
+            return Err(SignError::Mismatch);
+        }
+        let key_version = match input.path {
+            Path::Schnorr => SCHNORR_KEY_VERSION,
+            Path::Mldsa44 => MLDSA44_KEY_VERSION,
+            Path::Slhdsa128s => SLHDSA128S_KEY_VERSION,
+        };
+        let message = script_path_sighash(&tx, index, &spent, &leaf.hash, key_version);
+        tx.inputs[index].witness = v2_witness(roots, position, input.path, &message, leaf)?;
+    }
+    finish(plan, tx)
+}
+
+fn v2_witness(roots: &Roots, position: Position, path: Path, message: &[u8; 32], leaf: &Leaf) -> Result<Vec<Vec<u8>>, SignError> {
+    match path {
+        Path::Schnorr => {
+            let key = keys_v2::schnorr(roots, position).map_err(|_| SignError::V2Derivation)?;
+            let mut aux = Zeroizing::new([0; 32]);
+            getrandom::fill(&mut aux[..]).map_err(|_| SignError::Key(KeyError::Randomness))?;
+            let signature = key.sign_schnorr_with(message, &aux).map_err(|_| SignError::Key(KeyError::Schnorr))?;
+            Ok(schnorr_witness(&signature, leaf))
+        }
+        Path::Mldsa44 => {
+            let key = keys_v2::mldsa44(roots, position).map_err(|_| SignError::V2Derivation)?;
+            let error = SignError::Key(KeyError::Mldsa44);
+            let signature = mldsa::sign(message, MLDSA44_CONTEXT, &key.secret).map_err(|_| error)?;
+            if !mldsa::verify(&signature, message, MLDSA44_CONTEXT, &key.public) {
+                return Err(error);
+            }
+            Ok(mldsa44_witness(&signature, leaf))
+        }
+        Path::Slhdsa128s => {
+            let key = keys_v2::slhdsa128s(roots, position).map_err(|_| SignError::V2Derivation)?;
+            let error = SignError::Key(KeyError::Slhdsa128s);
+            let signature = slhdsa::sign(message, SLHDSA128S_CONTEXT, &key.secret).map_err(|_| error)?;
+            if !slhdsa::verify(&signature, message, SLHDSA128S_CONTEXT, &key.public) {
+                return Err(error);
+            }
+            Ok(slhdsa128s_witness(&signature[..], leaf))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +545,66 @@ mod tests {
     use crate::tx::{mldsa44_witness, slhdsa128s_witness};
     use sha2::Digest;
     use zeroize::Zeroizing;
+
+    fn v2_input(tree: &Arc<V2Tree>, path: Path, vout: u32, sats: u64) -> V2Input {
+        V2Input {
+            coin: Coin { txid: "ab".repeat(32), vout, sats, height: 73_000 },
+            chain: 0,
+            index: 0,
+            tree: tree.clone(),
+            path,
+        }
+    }
+
+    #[test]
+    fn hybrid_inputs_are_admitted_at_their_slh_size_and_required_inputs_may_not_be_skipped() {
+        let hybrid = Arc::new(V2Tree::e4_hybrid3(&[1; 32], &[2; mldsa::PUBLIC_KEY_LEN], &[3; slhdsa::PUBLIC_KEY_LEN]));
+        let to = parse_destination(&hybrid.address).unwrap();
+        let coins: Vec<_> = (0..13).map(|vout| v2_input(&hybrid, Path::Schnorr, vout, 100_000)).collect();
+        let (all, inputs, fallback) = plan_v2_spend(&coins, &[], &to, Amount::All, 0, None).unwrap();
+        assert_eq!((all.coins.len(), all.left), (12, 1));
+        assert_eq!(inputs[0].witness_size(), 135);
+        assert_eq!(inputs[0].fallback_witness_size(), 8_004);
+        let base = unsigned_transaction(&all.coins, &all.outputs, 0).encode(false).len();
+        assert_eq!(fallback, base + 2 + 12 * 8_004);
+        assert!(fallback <= MAX_TX_BYTES);
+        let required: Vec<_> = coins.iter().map(|i| i.coin.clone()).collect();
+        assert_eq!(plan_v2_spend(&coins, &required, &to, Amount::All, 0, None).unwrap_err(), PlanError::TooLarge);
+        assert_eq!(plan_v2_spend(&coins, &[], &to, Amount::Sats(1_200_000), 0, Some(&to.script_pubkey)).unwrap_err(), PlanError::TooLarge);
+    }
+
+    #[test]
+    fn selection_skips_a_large_fallback_witness_and_admits_a_smaller_c0_coin() {
+        let hybrid = Arc::new(V2Tree::e4_hybrid3(&[1; 32], &[2; mldsa::PUBLIC_KEY_LEN], &[3; slhdsa::PUBLIC_KEY_LEN]));
+        let c0 = Arc::new(V2Tree::c0_pq2(&[4; mldsa::PUBLIC_KEY_LEN], &[5; slhdsa::PUBLIC_KEY_LEN]));
+        let to = parse_destination(&hybrid.address).unwrap();
+        let mut coins: Vec<_> = (0..11).map(|vout| v2_input(&hybrid, Path::Schnorr, vout, 100_000)).collect();
+        coins.push(v2_input(&c0, Path::Mldsa44, 11, 90_000));
+        coins.push(v2_input(&hybrid, Path::Schnorr, 12, 80_000));
+        coins.push(v2_input(&c0, Path::Mldsa44, 13, 70_000));
+        let (all, inputs, fallback) = plan_v2_spend(&coins, &[], &to, Amount::All, 0, None).unwrap();
+        assert_eq!(all.left, 1);
+        assert_eq!(inputs.iter().filter(|i| i.tree.template == V2Template::E4Hybrid3).count(), 11);
+        assert!(inputs.iter().any(|i| i.coin.vout == 13));
+        assert!(!inputs.iter().any(|i| i.coin.vout == 12));
+        assert!(fallback <= MAX_TX_BYTES && all.sizes.size < fallback);
+        let (fixed, inputs, fallback) = plan_v2_spend(&coins, &[], &to, Amount::Sats(1_230_000), 0, Some(&to.script_pubkey)).unwrap();
+        assert_eq!(inputs.last().unwrap().coin.vout, 13);
+        assert!(fixed.change >= CHANGE_DUST && fallback <= MAX_TX_BYTES);
+        assert_eq!(fixed.fee, fee_of(&fixed.sizes));
+    }
+
+    #[test]
+    fn v2_signing_checks_each_planned_position_against_the_session_roots() {
+        let roots = Roots::from_parts(Zeroizing::new([1; 32]), Zeroizing::new([2; 32]));
+        let pos = Position::new(V2Template::E4Hybrid3, 0, 0).unwrap();
+        let tree = Arc::new(keys_v2::tree(&roots, pos).unwrap());
+        let to = parse_destination(&tree.address).unwrap();
+        let coin = v2_input(&tree, Path::Schnorr, 0, 100_000);
+        let (plan, mut inputs, _) = plan_v2_spend(&[coin], &[], &to, Amount::All, 0, None).unwrap();
+        inputs[0].index = 1;
+        assert_eq!(sign_v2_plan(&plan, &inputs, &roots).unwrap_err(), SignError::Mismatch);
+    }
 
     fn keys_of(seed_hex: &str) -> Keys {
         let seed: [u8; 32] = hex::decode(seed_hex).unwrap().try_into().unwrap();

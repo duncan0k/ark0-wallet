@@ -160,6 +160,7 @@ pub fn run() {
             app::forget_wallet,
             app::overview,
             app::plan_send,
+            app::v2_plan_send,
             app::confirm_send,
             app::pq2_new_address,
             app::pq2_scan,

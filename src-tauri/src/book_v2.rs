@@ -1,7 +1,7 @@
 //! The public address book of derivation version 2, kept apart from the pq2 book of version 1.
 //! The issuing, recovery and gap rules of pq2 apply to each template's two chains separately.
 use crate::keys_v2::Template;
-use crate::pq2::{ChainBook, Lineage, GAP_LIMIT};
+use crate::pq2::{ChainBook, Lineage, Version, GAP_LIMIT};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -78,6 +78,24 @@ impl Book {
         })
     }
 
+    pub fn lineage_of(&self, txid: &str) -> Option<&Lineage> {
+        self.lineages.iter().find(|l| l.versions.iter().any(|v| v.txid == txid))
+    }
+
+    pub fn add_version(&mut self, root: &Version, version: Version) {
+        if root.txid == version.txid {
+            return;
+        }
+        match self.lineages.iter_mut().find(|l| l.versions.iter().any(|v| v.txid == root.txid)) {
+            Some(l) => {
+                if !l.versions.iter().any(|v| v.txid == version.txid) {
+                    l.versions.push(version);
+                }
+            }
+            None => self.lineages.push(Lineage { versions: vec![root.clone(), version] }),
+        }
+    }
+
     pub fn valid(&self) -> bool {
         self.version == FILE_VERSION
             && self.templates.len() == TEMPLATES.len()
@@ -99,6 +117,28 @@ mod tests {
 
     fn addr(template: Template, chain: u32, index: u32) -> String {
         format!("{}-{chain}-{index}", template.name())
+    }
+
+    #[test]
+    fn rebuild_lineages_find_any_version_and_keep_each_txid_once() {
+        let mut book = Book::new("wallet", true);
+        let version = |txid: &str| Version { txid: txid.into(), inputs: vec!["anchor:0".into()] };
+        let first = version("first");
+        let second = version("second");
+        let third = version("third");
+        assert!(book.lineage_of(&first.txid).is_none());
+        book.add_version(&first, first.clone());
+        assert!(book.lineages.is_empty());
+        book.add_version(&first, second.clone());
+        book.add_version(&second, third.clone());
+        book.add_version(&first, third.clone());
+        let expected = vec![first, second, third];
+        assert_eq!(book.lineages.len(), 1);
+        for v in &expected {
+            assert_eq!(book.lineage_of(&v.txid).unwrap().versions, expected);
+        }
+        let bytes = serde_json::to_vec(&book).unwrap();
+        assert_eq!(serde_json::from_slice::<Book>(&bytes).unwrap(), book);
     }
 
     #[test]
