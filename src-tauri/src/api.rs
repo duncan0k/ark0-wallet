@@ -18,6 +18,10 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const RETRY_DEFAULT: u64 = 5;
 const RETRY_MAX: u64 = 30;
 const CALL_DEADLINE: u64 = 60;
+const HISTORY_DEADLINE: u64 = 180;
+const SCAN_TIMEOUT: u32 = 35;
+pub const MAX_HISTORY_SPAN: u32 = 120_000;
+pub const MAX_COIN_ADDRESSES: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -71,12 +75,13 @@ pub struct Coins {
 }
 
 /// The site's answer about addresses' history: whether any output was paid to each of them in a block from
-/// `from` to `tip_height` (confirmed payments only; mempool payments are in /api/utxos). A `tip_height`
+/// `from` to `to` (confirmed payments only; mempool payments are in /api/utxos). A `tip_height`
 /// below `from` (the site's tip went down in a reorganization) comes with nothing used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct History {
     pub tip_height: u32,
     pub from: u32,
+    pub to: u32,
     /// One per address asked about, in the same order.
     pub used: Vec<bool>,
 }
@@ -177,7 +182,7 @@ fn coins_from(status: u16, body: &Value) -> Result<Coins, ApiError> {
             u.get("height").and_then(u32_of).ok_or(ApiError::Malformed)?,
         );
         let coin = Coin { txid: txid.to_string(), vout, sats, height };
-        if !listed.insert(coin.outpoint()) {
+        if height == 0 || !listed.insert(coin.outpoint()) {
             return Err(ApiError::Malformed);
         }
         if u.get("spent_in_mempool").and_then(Value::as_bool).ok_or(ApiError::Malformed)? {
@@ -223,18 +228,62 @@ fn coins_from(status: u16, body: &Value) -> Result<Coins, ApiError> {
     Ok(coins)
 }
 
-/// /api/history's answer, read strictly: exactly the four fields, `from` as asked and not above the tip,
-/// and exactly one entry {address, used} per address asked about, in the order asked. Anything else fails
-/// the whole answer, which is then never read as "not used".
-fn history_from(status: u16, body: &Value, addresses: &[String], from: u32) -> Result<History, ApiError> {
+pub(crate) fn check_coin_addresses(
+    listed: &mut HashMap<String, String>, address: &str, coins: &Coins,
+) -> Result<(), ApiError> {
+    for outpoint in coins.spendable.iter().chain(&coins.pending).map(Coin::outpoint)
+        .chain(coins.incoming.iter().map(|i| format!("{}:{}", i.txid, i.vout)))
+    {
+        let owner = listed.entry(outpoint).or_insert_with(|| address.to_string());
+        if owner != address {
+            return Err(ApiError::Malformed);
+        }
+    }
+    Ok(())
+}
+
+fn batch_from(status: u16, body: &Value, addresses: &[String]) -> Result<(u32, Vec<Coins>), ApiError> {
+    let object = body.as_object().filter(|o| status == 200 && o.len() == 3).ok_or(ApiError::Malformed)?;
+    let tip = object.get("tip_height").and_then(u32_of).ok_or(ApiError::Malformed)?;
+    object.get("tip_hash").and_then(Value::as_str).filter(|h| is_txid(h)).ok_or(ApiError::Malformed)?;
+    let entries = object.get("addresses").and_then(Value::as_array)
+        .filter(|e| e.len() == addresses.len()).ok_or(ApiError::Malformed)?;
+    let mut listed = HashMap::new();
+    let mut found = Vec::with_capacity(entries.len());
+    for (entry, address) in entries.iter().zip(addresses) {
+        let fields = entry.as_object().filter(|e| e.len() == 5).ok_or(ApiError::Malformed)?;
+        if fields.get("address").and_then(Value::as_str) != Some(address.as_str())
+            || !entry["utxos"].is_array() || !entry["unconfirmed"].is_array()
+            || !entry["truncated"].is_boolean() || !entry["unconfirmed_complete"].is_boolean()
+        {
+            return Err(ApiError::Malformed);
+        }
+        let coins = coins_from(status, entry)?;
+        if coins.spendable.iter().chain(&coins.pending).any(|c| c.height > tip) {
+            return Err(ApiError::Malformed);
+        }
+        check_coin_addresses(&mut listed, address, &coins)?;
+        found.push(coins);
+    }
+    Ok((tip, found))
+}
+
+/// The exact fields, requested start, covered end and ordered entries must agree with the request.
+fn history_from(status: u16, body: &Value, addresses: &[String], from: u32, to: u32) -> Result<History, ApiError> {
     let object = body.as_object().filter(|_| status == 200).ok_or(ApiError::Malformed)?;
-    if object.len() != 4 {
+    if object.len() != 5 {
         return Err(ApiError::Malformed);
     }
     let tip_height = object.get("tip_height").and_then(u32_of).ok_or(ApiError::Malformed)?;
     object.get("tip_hash").and_then(Value::as_str).filter(|h| is_txid(h)).ok_or(ApiError::Malformed)?;
     let answered_from = object.get("from").and_then(u32_of).ok_or(ApiError::Malformed)?;
     if answered_from != from {
+        return Err(ApiError::Malformed);
+    }
+    let covered = object.get("to").and_then(u32_of).ok_or(ApiError::Malformed)?;
+    if (tip_height < from && covered != tip_height)
+        || (tip_height >= from && !(from..=tip_height.min(to)).contains(&covered))
+    {
         return Err(ApiError::Malformed);
     }
     let entries = object.get("addresses").and_then(Value::as_array).ok_or(ApiError::Malformed)?;
@@ -254,7 +303,7 @@ fn history_from(status: u16, body: &Value, addresses: &[String], from: u32) -> R
     if tip_height < from && used.iter().any(|u| *u) {
         return Err(ApiError::Malformed);
     }
-    Ok(History { tip_height, from, used })
+    Ok(History { tip_height, from, to: covered, used })
 }
 
 /// TLS with ring and the Mozilla roots: reqwest is built without a crypto provider of its own.
@@ -297,6 +346,20 @@ fn ask_again(status: u16, body: &Value) -> bool {
     (status == 429 && body.get("error").and_then(Value::as_str) == Some("limit")) || try_later(status, body)
 }
 
+fn valid_addresses(addresses: &[String], max: usize) -> bool {
+    (1..=max).contains(&addresses.len())
+        && addresses.iter().collect::<HashSet<_>>().len() == addresses.len()
+        && addresses.iter().all(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+fn address_query(mut path: String, addresses: &[String]) -> String {
+    for address in addresses {
+        path.push_str("&address=");
+        path.push_str(address);
+    }
+    path
+}
+
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .use_preconfigured_tls(tls_config())
@@ -328,11 +391,19 @@ impl Api {
     /// nothing: every caller asks with no lock of the wallet's held but the address book's (app.rs), and checks
     /// after the answer that its wallet is still the open one.
     async fn get(&self, path: &str) -> Result<(u16, Value), ApiError> {
-        let deadline = tokio::time::Instant::now() + self.unit * CALL_DEADLINE as u32;
+        self.get_until(path, CALL_DEADLINE, false).await
+    }
+
+    async fn get_until(&self, path: &str, seconds: u64, scan: bool) -> Result<(u16, Value), ApiError> {
+        let deadline = tokio::time::Instant::now() + self.unit * seconds as u32;
         loop {
             // Each attempt, from connecting to the end of the body, gets only the time left.
             let attempt = async {
-                let response = self.client.get(format!("{}{path}", self.base)).send().await.map_err(|_| ApiError::Unreachable)?;
+                let mut request = self.client.get(format!("{}{path}", self.base));
+                if scan {
+                    request = request.timeout(self.unit * SCAN_TIMEOUT);
+                }
+                let response = request.send().await.map_err(|_| ApiError::Unreachable)?;
                 let status = response.status().as_u16();
                 let wait = retry_after(response.headers());
                 let body: Value = serde_json::from_slice(&body_of(response).await?).map_err(|_| ApiError::Malformed)?;
@@ -340,7 +411,10 @@ impl Api {
             };
             let (status, wait, body) = tokio::time::timeout_at(deadline, attempt).await.map_err(|_| ApiError::Unreachable)??;
             let pause = self.unit * wait as u32;
-            if self.retry && ask_again(status, &body) && tokio::time::Instant::now() + pause < deadline {
+            let unavailable = status == 503 && body.get("error").and_then(Value::as_str) == Some("unavailable");
+            if self.retry && !(scan && unavailable) && ask_again(status, &body)
+                && tokio::time::Instant::now() + pause < deadline
+            {
                 tokio::time::sleep(pause).await;
                 continue;
             }
@@ -377,6 +451,7 @@ impl Api {
         Ok(body)
     }
 
+    #[cfg(test)]
     pub async fn coins(&self, address: &str) -> Result<Coins, ApiError> {
         let (status, body) = self.get(&format!("/api/utxos?address={address}")).await?;
         // "Try later", as for history: the site is busy or cannot reach its node, which says nothing of the answer.
@@ -386,26 +461,30 @@ impl Api {
         coins_from(status, &body)
     }
 
-    /// Whether outputs were paid to these addresses (1 to 20, of this network) in blocks from `from` on.
-    /// A refusal (400), a "try later" (503), a missing endpoint or any malformed answer is an error.
-    pub async fn history(&self, addresses: &[String], from: u32) -> Result<History, ApiError> {
-        if addresses.is_empty() || addresses.len() > MAX_HISTORY_ADDRESSES
-            || !addresses.iter().all(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
-        {
+    pub async fn coins_batch(&self, addresses: &[String]) -> Result<(u32, Vec<Coins>), ApiError> {
+        if !valid_addresses(addresses, MAX_COIN_ADDRESSES) {
             return Err(ApiError::Malformed);
         }
-        let mut path = format!("/api/history?from={from}");
-        for a in addresses {
-            path.push_str("&address=");
-            path.push_str(a);
-        }
-        let (status, body) = self.get(&path).await?;
+        let path = address_query("/api/utxos?batch=1".to_string(), addresses);
+        let (status, body) = self.get_until(&path, CALL_DEADLINE, true).await?;
         if try_later(status, &body) {
             return Err(ApiError::Unreachable);
         }
-        history_from(status, &body, addresses, from)
+        batch_from(status, &body, addresses)
     }
 
+    /// Whether outputs were paid in a bounded, inclusive range. An answer can cover only part of it.
+    pub async fn history(&self, addresses: &[String], from: u32, to: u32) -> Result<History, ApiError> {
+        if !valid_addresses(addresses, MAX_HISTORY_ADDRESSES) || to < from || to - from >= MAX_HISTORY_SPAN {
+            return Err(ApiError::Malformed);
+        }
+        let path = address_query(format!("/api/history?from={from}&to={to}"), addresses);
+        let (status, body) = self.get_until(&path, HISTORY_DEADLINE, true).await?;
+        if try_later(status, &body) {
+            return Err(ApiError::Unreachable);
+        }
+        history_from(status, &body, addresses, from, to)
+    }
     pub async fn tx_status(&self, txid: &str) -> Result<TxStatus, ApiError> {
         if !is_txid(txid) {
             return Err(ApiError::Malformed);
@@ -537,7 +616,7 @@ pub(crate) mod tests {
         let took = started.elapsed();
         assert_eq!(server.join().unwrap().len(), 4);
         assert!(took >= unit * 12 && took < unit * 40, "{took:?}");
-        // A Retry-After above 30 is 30; "unavailable" is asked again too; coins, history, tx and proof as state.
+        // A Retry-After above 30 is 30; "unavailable" is asked again too; legacy coins, tx and proof as state.
         let (api, server) = serve_waiting(vec![limit("Retry-After: 600\r\n"), response_with(503, "", r#"{"error":"unavailable"}"#), response(200, r#"{"status":"mempool"}"#)], unit);
         let started = Instant::now();
         assert_eq!(tauri::async_runtime::block_on(api.tx_status(&"a".repeat(64))), Ok(TxStatus::Mempool));
@@ -548,9 +627,9 @@ pub(crate) mod tests {
         let (api, server) = serve_waiting(vec![limit("Retry-After: 30\r\n"); 2], unit);
         assert_eq!(tauri::async_runtime::block_on(api.coins("tb1zaa")).map(|_| ()), Err(ApiError::Limit));
         assert_eq!(server.join().unwrap().len(), 2);
-        let (api, server) = serve_waiting(vec![busy("Retry-After: 30\r\n"); 2], unit);
-        assert_eq!(tauri::async_runtime::block_on(api.history(&["tb1zaa".to_string()], 0)), Err(ApiError::Unreachable));
-        assert_eq!(server.join().unwrap().len(), 2);
+        let (api, server) = serve_waiting(vec![busy("Retry-After: 30\r\n"); 6], unit);
+        assert_eq!(tauri::async_runtime::block_on(api.history(&["tb1zaa".to_string()], 0, 0)), Err(ApiError::Unreachable));
+        assert_eq!(server.join().unwrap().len(), 6);
         // Other refusals are not asked again: a 429 without "limit", a 503 of another kind, a 400.
         for other in [response(429, r#"{"error":"other"}"#), response(503, r#"{"error":"down"}"#), response(400, r#"{"error":"request"}"#)] {
             let (api, server) = serve_waiting(vec![other], unit);
@@ -594,12 +673,29 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn serve_with(responses: Vec<String>, before_reply: impl Fn() + Send + 'static) -> (Api, JoinHandle<Vec<String>>) {
+        serve_script(responses, before_reply, false)
+    }
+
+    pub(crate) fn serve_batches(responses: Vec<String>) -> (Api, JoinHandle<Vec<String>>) {
+        serve_batches_with(responses, || {})
+    }
+
+    pub(crate) fn serve_batches_with(
+        responses: Vec<String>, before_reply: impl Fn() + Send + 'static,
+    ) -> (Api, JoinHandle<Vec<String>>) {
+        serve_script(responses, before_reply, true)
+    }
+
+    fn serve_script(
+        responses: Vec<String>, before_reply: impl Fn() + Send + 'static, batches: bool,
+    ) -> (Api, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let api = loopback(&listener);
         listener.set_nonblocking(true).unwrap();
         let server = thread::spawn(move || {
             let mut requests = Vec::new();
-            for response in responses {
+            let mut responses = responses.into_iter();
+            while let Some(mut reply) = responses.next() {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let mut socket = loop {
                     match listener.accept() {
@@ -626,13 +722,42 @@ pub(crate) mod tests {
                 assert!(length <= MAX_BODY_BYTES);
                 // Read the whole POST body: otherwise a reset when the connection closes can overtake the answer already written.
                 socket.read_exact(&mut vec![0; length]).unwrap();
+                if batches {
+                    let path = request.split_whitespace().nth(1).unwrap();
+                    if let Some(query) = path.strip_prefix("/api/utxos?batch=1&") {
+                        let addresses: Vec<_> = query.split('&').map(|a| a.strip_prefix("address=").unwrap()).collect();
+                        let parts = std::iter::once(reply).chain(responses.by_ref().take(addresses.len() - 1));
+                        reply = scripted_batch(&addresses, parts);
+                    } else {
+                        assert!(!path.starts_with("/api/utxos"));
+                    }
+                }
                 requests.push(request);
                 before_reply();
-                socket.write_all(response.as_bytes()).unwrap();
+                socket.write_all(reply.as_bytes()).unwrap();
             }
             requests
         });
         (api, server)
+    }
+
+    /// Assemble the fixture's per-address entries in the order requested by the wallet.
+    fn scripted_batch(addresses: &[&str], parts: impl Iterator<Item = String>) -> String {
+        let mut entries = Vec::new();
+        let mut refusal = None;
+        for (address, part) in addresses.iter().zip(parts) {
+            if !part.starts_with("HTTP/1.1 200 ") {
+                refusal = Some(part);
+                continue;
+            }
+            let (_, body) = part.split_once("\r\n\r\n").unwrap();
+            let mut entry: Value = serde_json::from_str(body).unwrap();
+            entry["address"] = json!(address);
+            entries.push(entry);
+        }
+        refusal.unwrap_or_else(|| response(200, &json!({
+            "tip_height": 40_000, "tip_hash": "ab".repeat(32), "addresses": entries,
+        }).to_string()))
     }
 
     /// A fake API that answers every request from `answer(method and path, body)` until the returned flag
@@ -741,9 +866,9 @@ pub(crate) mod tests {
     #[test]
     fn history_answers_are_read_strictly() {
         let asked = vec!["tb1zaa".to_string(), "tb1zbb".to_string()];
-        let good = json!({"tip_height": 60_000, "tip_hash": "ab".repeat(32), "from": 55_000,
+        let good = json!({"tip_height": 60_000, "tip_hash": "ab".repeat(32), "from": 55_000, "to": 60_000,
             "addresses": [{"address": "tb1zaa", "used": true}, {"address": "tb1zbb", "used": false}]});
-        assert_eq!(history_from(200, &good, &asked, 55_000), Ok(History { tip_height: 60_000, from: 55_000, used: vec![true, false] }));
+        assert_eq!(history_from(200, &good, &asked, 55_000, 60_000), Ok(History { tip_height: 60_000, from: 55_000, to: 60_000, used: vec![true, false] }));
         let broken: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
             ("an entry missing", Box::new(|v| { v["addresses"].as_array_mut().unwrap().pop(); })),
             ("an extra entry", Box::new(|v| v["addresses"].as_array_mut().unwrap().push(json!({"address": "tb1zcc", "used": false})))),
@@ -762,14 +887,15 @@ pub(crate) mod tests {
         for (what, edit) in broken {
             let mut v = good.clone();
             edit(&mut v);
-            assert_eq!(history_from(200, &v, &asked, 55_000), Err(ApiError::Malformed), "{what}");
+            assert_eq!(history_from(200, &v, &asked, 55_000, 60_000), Err(ApiError::Malformed), "{what}");
         }
-        assert_eq!(history_from(404, &good, &asked, 55_000), Err(ApiError::Malformed));
+        assert_eq!(history_from(404, &good, &asked, 55_000, 60_000), Err(ApiError::Malformed));
         // A tip below `from` with nothing used is an answer: the caller asks again from below it.
         let mut lower = good.clone();
         lower["tip_height"] = json!(54_000);
+        lower["to"] = json!(54_000);
         lower["addresses"][0]["used"] = json!(false);
-        assert_eq!(history_from(200, &lower, &asked, 55_000), Ok(History { tip_height: 54_000, from: 55_000, used: vec![false, false] }));
+        assert_eq!(history_from(200, &lower, &asked, 55_000, 60_000), Ok(History { tip_height: 54_000, from: 55_000, to: 54_000, used: vec![false, false] }));
         // Over HTTP: the query, and "try later" and refusals as errors.
         let body = good.to_string();
         let (api, server) = serve(vec![
@@ -781,16 +907,142 @@ pub(crate) mod tests {
         ]);
         let results = tauri::async_runtime::block_on(async {
             let mut r = Vec::new();
-            for _ in 0..5 { r.push(api.history(&asked, 55_000).await); }
+            for _ in 0..5 { r.push(api.history(&asked, 55_000, 60_000).await); }
             r
         });
         let requests = server.join().unwrap();
-        assert!(requests[0].starts_with("GET /api/history?from=55000&address=tb1zaa&address=tb1zbb HTTP/1.1"));
+        assert!(requests[0].starts_with("GET /api/history?from=55000&to=60000&address=tb1zaa&address=tb1zbb HTTP/1.1"));
         assert!(results[0].is_ok());
         assert_eq!(&results[1..], &[Err(ApiError::Unreachable), Err(ApiError::Unreachable), Err(ApiError::Malformed), Err(ApiError::Malformed)]);
         let too_many: Vec<String> = (0..21).map(|i| format!("tb1z{i}")).collect();
-        assert_eq!(tauri::async_runtime::block_on(api.history(&too_many, 0)), Err(ApiError::Malformed));
-        assert_eq!(tauri::async_runtime::block_on(api.history(&["tb1z&x=1".to_string()], 0)), Err(ApiError::Malformed));
+        assert_eq!(tauri::async_runtime::block_on(api.history(&too_many, 0, 0)), Err(ApiError::Malformed));
+        assert_eq!(tauri::async_runtime::block_on(api.history(&["tb1z&x=1".to_string()], 0, 0)), Err(ApiError::Malformed));
+    }
+
+    pub(crate) fn coin_batch_fixture(tip: u32, entries: &[(&str, Vec<Value>)]) -> Value {
+        let entries: Vec<_> = entries.iter().map(|(address, coins)| json!({
+            "address": address, "utxos": coins, "truncated": false,
+            "unconfirmed": [], "unconfirmed_complete": true,
+        })).collect();
+        json!({"tip_height": tip, "tip_hash": "ab".repeat(32), "addresses": entries})
+    }
+
+    #[test]
+    fn bounded_history_validates_coverage_and_refuses_bad_requests_locally() {
+        let addresses = vec!["tb1zaa".to_string()];
+        let good = json!({"tip_height": 20, "tip_hash": "ab".repeat(32), "from": 10, "to": 12,
+            "addresses": [{"address": "tb1zaa", "used": true}]});
+        assert_eq!(history_from(200, &good, &addresses, 10, 15).unwrap().to, 12);
+        for (tip, to, used) in [(20, 9, false), (20, 16, false), (11, 12, false), (9, 8, false), (9, 9, true)] {
+            let mut bad = good.clone();
+            bad["tip_height"] = json!(tip);
+            bad["to"] = json!(to);
+            bad["addresses"][0]["used"] = json!(used);
+            assert_eq!(history_from(200, &bad, &addresses, 10, 15), Err(ApiError::Malformed));
+        }
+        let mut missing = good;
+        missing.as_object_mut().unwrap().remove("to");
+        assert_eq!(history_from(200, &missing, &addresses, 10, 15), Err(ApiError::Malformed));
+        let (api, socket) = idle();
+        tauri::async_runtime::block_on(async {
+            assert_eq!(api.history(&addresses, 2, 1).await, Err(ApiError::Malformed));
+            assert_eq!(api.history(&addresses, 2, 120_002).await, Err(ApiError::Malformed));
+            assert_eq!(api.history(&[], 2, 2).await, Err(ApiError::Malformed));
+        });
+        assert_eq!(socket.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn batch_query_and_shape_are_checked() {
+        let addresses = vec!["tb1zaa".to_string(), "tb1zbb".to_string()];
+        let good = coin_batch_fixture(10, &[("tb1zaa", vec![utxo('a', 0, 1000)]), ("tb1zbb", vec![])]);
+        let mut wrong = Vec::new();
+        for field in ["tip_height", "tip_hash", "addresses"] {
+            let mut bad = good.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            wrong.push(bad);
+        }
+        for field in ["address", "utxos", "truncated", "unconfirmed", "unconfirmed_complete"] {
+            let mut bad = good.clone();
+            bad["addresses"][0].as_object_mut().unwrap().remove(field);
+            wrong.push(bad);
+        }
+        let edits: &[fn(&mut Value)] = &[
+            |b| { b["addresses"].as_array_mut().unwrap().pop(); },
+            |b| b["addresses"].as_array_mut().unwrap().reverse(),
+            |b| b["addresses"][1]["address"] = json!("tb1zcc"),
+            |b| b["addresses"][1]["extra"] = json!(false),
+            |b| b["extra"] = json!(false),
+            |b| b["tip_height"] = json!(9),
+            |b| { let coins = b["addresses"][0]["utxos"].clone(); b["addresses"][1]["utxos"] = coins; },
+        ];
+        for edit in edits {
+            let mut bad = good.clone();
+            edit(&mut bad);
+            wrong.push(bad);
+        }
+        wrong.push(good["addresses"][0].clone());
+        assert!(wrong.iter().all(|body| batch_from(200, body, &addresses) == Err(ApiError::Malformed)));
+        let (api, server) = serve(vec![
+            response(200, &good.to_string()),
+            response(503, r#"{"error":"busy"}"#),
+            response(503, r#"{"error":"unavailable"}"#),
+        ]);
+        tauri::async_runtime::block_on(async {
+            assert_eq!(api.coins_batch(&addresses).await.unwrap().0, 10);
+            for _ in 0..2 { assert_eq!(api.coins_batch(&addresses).await, Err(ApiError::Unreachable)); }
+        });
+        assert!(server.join().unwrap().iter().all(|r|
+            r.starts_with("GET /api/utxos?batch=1&address=tb1zaa&address=tb1zbb HTTP/1.1")));
+        let (api, socket) = idle();
+        tauri::async_runtime::block_on(async {
+            let too_many: Vec<_> = (0..21).map(|i| format!("tb1z{i}")).collect();
+            for bad in [vec![], vec![addresses[0].clone(); 2], too_many] {
+                assert_eq!(api.coins_batch(&bad).await, Err(ApiError::Malformed));
+            }
+        });
+        assert_eq!(socket.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn zero_height_is_malformed_for_spendable_and_pending_coins() {
+        for spent in [false, true] {
+            let mut coin = utxo('a', 0, 1000);
+            coin["height"] = json!(0);
+            coin["spent_in_mempool"] = json!(spent);
+            let body = coin_batch_fixture(10, &[("tb1zaa", vec![coin])]);
+            assert_eq!(coins_from(200, &body["addresses"][0]), Err(ApiError::Malformed));
+            assert_eq!(batch_from(200, &body, &["tb1zaa".to_string()]), Err(ApiError::Malformed));
+        }
+    }
+
+    #[test]
+    fn bounded_requests_wait_for_limit_and_busy_but_never_for_unavailable() {
+        let unit = Duration::from_millis(20);
+        let asked = ["tb1zaa".to_string()];
+        let limit = response_with(429, "Retry-After: 30\r\n", r#"{"error":"limit"}"#);
+        let busy = response_with(503, "Retry-After: 25\r\n", r#"{"error":"busy"}"#);
+        let unavailable = response(503, r#"{"error":"unavailable"}"#);
+        let history = response(200, &json!({"tip_height": 10, "tip_hash": "ab".repeat(32),
+            "from": 10, "to": 10, "addresses": [{"address": "tb1zaa", "used": false}]}).to_string());
+        let coins = response(200, &coin_batch_fixture(10, &[("tb1zaa", vec![])]).to_string());
+        let (api, server) = serve_waiting(vec![limit.clone(), busy.clone(), limit.clone(), busy.clone(), history], unit);
+        assert!(tauri::async_runtime::block_on(api.history(&asked, 10, 10)).is_ok());
+        assert_eq!(server.join().unwrap().len(), 5);
+        let (api, server) = serve_waiting(vec![limit.clone(), busy.clone(), coins], unit);
+        assert!(tauri::async_runtime::block_on(api.coins_batch(&asked)).is_ok());
+        assert_eq!(server.join().unwrap().len(), 3);
+        let (api, server) = serve_waiting(vec![limit, busy.clone(), busy], unit);
+        assert_eq!(tauri::async_runtime::block_on(api.coins_batch(&asked)), Err(ApiError::Unreachable));
+        assert_eq!(server.join().unwrap().len(), 3);
+        let (api, server) = serve_waiting(vec![unavailable.clone(), unavailable], unit);
+        tauri::async_runtime::block_on(async {
+            assert_eq!(api.history(&asked, 10, 10).await, Err(ApiError::Unreachable));
+            assert_eq!(api.coins_batch(&asked).await, Err(ApiError::Unreachable));
+        });
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /api/history?"));
+        assert!(requests[1].starts_with("GET /api/utxos?"));
     }
 
     #[test]

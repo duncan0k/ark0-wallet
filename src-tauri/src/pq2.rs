@@ -26,7 +26,7 @@ pub const GAP_LIMIT: u32 = 20;
 pub const WIDER_SCAN: u32 = 100;
 /// 2: addresses of reserved indices and how far each one's history has been checked (`checked`). Books of
 /// version 1 are migrated when the wallet is opened (`migrate_from_1`). A book of version 2 written with a
-/// single watermark for all reserved addresses is read without it: each address is checked from block 0
+/// single watermark for all reserved addresses is read without it: each address is checked from H4T
 /// once.
 const FILE_VERSION: u32 = 2;
 
@@ -43,8 +43,7 @@ pub struct ChainBook {
     /// The address of every index handed out, used, or reserved by a scan, so that the wallet knows its own
     /// addresses without deriving keys.
     pub addresses: BTreeMap<u32, String>,
-    /// For each reserved index, the height up to which its address's history has been checked (by a
-    /// history check, or by the scan that reserved it). An index without one is checked from block 0.
+    /// The checked height for reserved indices, and the watermark for used indices whose coins were emptied.
     #[serde(default)]
     pub checked: BTreeMap<u32, u32>,
 }
@@ -90,8 +89,21 @@ impl ChainBook {
         self.handed_out.union(&self.used).copied().collect()
     }
 
-    /// Indices a scan reserved, neither handed out here nor seen used: their history is checked on every
-    /// refresh, from the tip of the last check.
+    pub fn is_emptied(&self, index: u32) -> bool {
+        self.used.contains(&index) && self.checked.contains_key(&index)
+    }
+
+    pub fn active(&self) -> Vec<u32> {
+        self.watched().into_iter().filter(|i| !self.is_emptied(*i)).collect()
+    }
+
+    pub fn history_indices(&self) -> Vec<u32> {
+        let mut indices = self.reserved();
+        indices.extend(self.used.iter().copied().filter(|i| self.is_emptied(*i)));
+        indices
+    }
+
+    /// Indices a scan reserved, neither handed out here nor seen used.
     pub fn reserved(&self) -> Vec<u32> {
         (0..self.issued).filter(|i| !self.handed_out.contains(i) && !self.used.contains(i)).collect()
     }

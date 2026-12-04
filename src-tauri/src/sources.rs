@@ -180,9 +180,23 @@ fn merge_coins(mut a: Coins, b: Coins) -> (Coins, bool) {
         .chain(b.spendable.iter().filter(|c| !in_a.contains(&c.outpoint())))
         .map(|c| Incoming { txid: c.txid.clone(), vout: c.vout, sats: c.sats })
         .collect();
+    let heights: HashMap<_, _> = b.spendable.iter().chain(&b.pending).map(|c| (c.outpoint(), c.height)).collect();
+    let left_heights: HashMap<_, _> = a.spendable.iter().chain(&a.pending).map(|c| (c.outpoint(), c.height)).collect();
+    let mut disagree = disagree;
+    for coin in a.spendable.iter_mut().chain(&mut a.pending) {
+        if let Some(&height) = heights.get(&coin.outpoint()) {
+            disagree |= height != coin.height;
+            coin.height = coin.height.min(height);
+        }
+    }
     a.spendable.retain(|c| other.get(&c.outpoint()) == Some(&c.sats));
-    a.pending = union(a.pending, b.pending, Coin::outpoint);
-    a.incoming = union(union(a.incoming, b.incoming, |i| format!("{}:{}", i.txid, i.vout)), lone, |i| format!("{}:{}", i.txid, i.vout));
+    let mut b = b;
+    for coin in &mut b.pending {
+        if let Some(&height) = left_heights.get(&coin.outpoint()) {
+            coin.height = coin.height.min(height);
+        }
+    }
+    a.pending = union(a.pending, b.pending, Coin::outpoint);    a.incoming = union(union(a.incoming, b.incoming, |i| format!("{}:{}", i.txid, i.vout)), lone, |i| format!("{}:{}", i.txid, i.vout));
     for (outpoint, txids) in b.spent_by { a.spent_by.entry(outpoint).or_default().extend(txids); }
     a.unnamed_spenders.extend(b.unnamed_spenders);
     a.incoming_complete &= b.incoming_complete;
@@ -269,19 +283,42 @@ impl Sources {
         answer
     }
 
+    #[cfg(test)]
     pub async fn coins(&self, address: &str) -> Answer<Result<Coins, ApiError>> {
         let (a, b) = together(self.first.coins(address), self.second.coins(address)).await;
         combine(a, b, merge_coins)
     }
 
+    pub async fn coins_batch(&self, addresses: &[String]) -> Result<(u32, Vec<Answer<Result<Coins, ApiError>>>), ApiError> {
+        let (a, b) = together(self.first.coins_batch(addresses), self.second.coins_batch(addresses)).await;
+        let (tip, entries): (_, Vec<_>) = match (a, b) {
+            (Ok((a_tip, a)), Ok((b_tip, b))) => (
+                a_tip.min(b_tip), a.into_iter().zip(b).map(|(a, b)| combine(Ok(a), Ok(b), merge_coins)).collect()
+            ),
+            (Ok((tip, entries)), Err(_)) | (Err(_), Ok((tip, entries))) => (
+                tip, entries.into_iter().map(|coins| Answer {
+                    value: Ok(coins), flags: Flags { one_source: true, disagree: false },
+                }).collect()
+            ),
+            (Err(error), Err(_)) => return Err(error),
+        };
+        let mut listed = HashMap::new();
+        for (address, answer) in addresses.iter().zip(&entries) {
+            if let Ok(coins) = &answer.value {
+                crate::api::check_coin_addresses(&mut listed, address, coins)?;
+            }
+        }
+        Ok((tip, entries))
+    }
+
     /// Address history from both: used when either says so (the cautious answer for handing addresses
     /// out), and the lower tip, so that the next check from there misses no block of either.
-    pub async fn history(&self, addresses: &[String], from: u32) -> Answer<Result<History, ApiError>> {
-        let (a, b) = together(self.first.history(addresses, from), self.second.history(addresses, from)).await;
+    pub async fn history(&self, addresses: &[String], from: u32, to: u32) -> Answer<Result<History, ApiError>> {
+        let (a, b) = together(self.first.history(addresses, from, to), self.second.history(addresses, from, to)).await;
         combine(a, b, |a, b| {
             let disagree = a.used != b.used;
             let used = a.used.iter().zip(&b.used).map(|(x, y)| *x || *y).collect();
-            (History { tip_height: a.tip_height.min(b.tip_height), from: a.from, used }, disagree)
+            (History { tip_height: a.tip_height.min(b.tip_height), from: a.from, to: a.to.min(b.to), used }, disagree)
         })
     }
 
@@ -368,6 +405,83 @@ pub(crate) mod tests {
         first.join().unwrap();
         second.join().unwrap();
         answer
+    }
+
+    #[test]
+    fn bounded_history_keeps_uses_and_takes_the_lower_coverage() {
+        let asked = ["tb1zaa".to_string(), "tb1zbb".to_string()];
+        let history = |tip, to, first, second| response(200, &json!({
+            "tip_height": tip, "tip_hash": "ab".repeat(32), "from": 10, "to": to,
+            "addresses": [{"address": "tb1zaa", "used": first}, {"address": "tb1zbb", "used": second}],
+        }).to_string());
+        let a = history(22, 18, true, false);
+        let b = history(19, 16, false, true);
+        let bad = response(503, r#"{"error":"unavailable"}"#);
+        for (left, right, expected) in [
+            (a.clone(), b.clone(), Some((19, 16, vec![true, true], false, true))),
+            (bad.clone(), b, Some((19, 16, vec![false, true], true, false))),
+            (a, bad.clone(), Some((22, 18, vec![true, false], true, false))),
+            (bad.clone(), bad, None),
+        ] {
+            let (left, first) = serve(vec![left]);
+            let (right, second) = serve(vec![right]);
+            let answer = block_on(Sources::new(left, right).history(&asked, 10, 20));
+            first.join().unwrap();
+            second.join().unwrap();
+            match expected {
+                Some((tip, to, used, one_source, disagree)) => {
+                    assert_eq!(answer.flags, Flags { one_source, disagree });
+                    assert_eq!(answer.value.unwrap(), History { tip_height: tip, from: 10, to, used });
+                }
+                None => assert_eq!(answer.value, Err(ApiError::Unreachable)),
+            }
+        }
+    }
+
+    #[test]
+    fn batch_merges_each_address_and_drops_sources_that_list_height_zero() {
+        use crate::api::tests::coin_batch_fixture;
+        let asked = ["tb1zaa".to_string(), "tb1zbb".to_string()];
+        let left_body = coin_batch_fixture(20, &[("tb1zaa", vec![utxo('a', 0, 1000)]), ("tb1zbb", vec![utxo('b', 0, 2000)])]);
+        let right_body = coin_batch_fixture(18, &[("tb1zaa", vec![utxo('a', 0, 1000)]), ("tb1zbb", vec![])]);
+        let mut invalid = left_body.clone();
+        invalid["addresses"][0]["utxos"][0]["height"] = json!(0);
+        let lookup = |a: &Value, b: &Value| {
+            let (left, first) = serve(vec![response(200, &a.to_string())]);
+            let (right, second) = serve(vec![response(200, &b.to_string())]);
+            let result = block_on(Sources::new(left, right).coins_batch(&asked));
+            first.join().unwrap();
+            second.join().unwrap();
+            result
+        };
+        let (tip, replies) = lookup(&left_body, &right_body).unwrap();
+        assert_eq!(tip, 18);
+        assert_eq!(replies[0].flags, Flags::default());
+        assert_eq!(replies[0].value.as_ref().unwrap().spendable.len(), 1);
+        assert!(replies[1].flags.disagree && replies[1].value.as_ref().unwrap().spendable.is_empty());
+        for (a, b) in [(&invalid, &right_body), (&right_body, &invalid)] {
+            let (tip, replies) = lookup(a, b).unwrap();
+            assert_eq!(tip, 18);
+            assert!(replies.iter().all(|r| r.flags.one_source && !r.flags.disagree));
+            assert!(replies[1].value.as_ref().unwrap().incoming.is_empty());
+        }
+        assert_eq!(lookup(&invalid, &invalid), Err(ApiError::Malformed));
+    }
+
+    #[test]
+    fn confirmed_and_pending_coins_keep_the_lower_height_in_either_order() {
+        for gate in [crate::chain::H4T, crate::chain::H5] {
+            let coin = |height| Coin { txid: "a".repeat(64), vout: 0, sats: 1000, height };
+            for (a, b) in [(gate - 1, gate), (gate, gate - 1), (gate, gate)] {
+                for pending in [false, true] {
+                    let coins = |height| if pending { Coins { pending: vec![coin(height)], ..Coins::default() } }
+                        else { Coins { spendable: vec![coin(height)], ..Coins::default() } };
+                    let (merged, disagree) = merge_coins(coins(a), coins(b));
+                    assert_eq!(disagree, a != b);
+                    assert_eq!(if pending { merged.pending } else { merged.spendable }, vec![coin(a.min(b))]);
+                }
+            }
+        }
     }
 
     #[test]
