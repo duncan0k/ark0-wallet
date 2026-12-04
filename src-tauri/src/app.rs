@@ -1974,8 +1974,10 @@ async fn overview_of(state: &AppState) -> Res<Overview> {
 /// For each group of k addresses with the same start and from, a check makes ceil(k/20) history walks, each
 /// covering ceil((tip - from + 1)/10,000) ranges in requests of at most 12 ranges.
 /// A recovery batch makes one walk of ceil((tip - start + 1)/10,000) ranges and one coin batch.
-/// These counts assume answers cover their whole piece. Each partial answer adds one request
-/// to resume from its to + 1, and at most one more range. Retry-After can add requests.
+/// These counts assume answers cover their whole piece. A partial answer or a difference in the
+/// end heights of two sources' answers adds requests and ranges. The next piece starts after the
+/// lower end, and the source that went further is asked again from there. There is no exact bound
+/// on the extra requests and ranges. Retry-After can add requests.
 /// A version 2 plan asks ceil(o/20) batches for watched addresses of spendable templates,
 /// ceil(c/20) for other version 2 addresses without a recent answer (all of them while a
 /// version 2 payment is in the mempool), and ceil(x/20) for fixed and pq2 cache misses.
@@ -1987,6 +1989,8 @@ async fn overview_of(state: &AppState) -> Res<Overview> {
 /// version 2 templates are always asked afresh, as are all version 2 addresses while an earlier
 /// version 2 payment is recorded in the mempool. Confirmation rechecks and drills ask all
 /// their addresses afresh.
+/// A recent answer that expired while a lookup waited on the network is asked again.
+/// Each such round adds ceil(e/20) batches for its e answers.
 async fn overview_with_clock(state: &AppState, clock: impl Fn() -> Instant) -> Res<Overview> {
     let mut listed = HashMap::new();
     let snapshot = state.snapshot()?;
