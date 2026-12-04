@@ -304,29 +304,36 @@ pub mod privnet {
 
         #[test]
         fn standing_files_pin_outpoints_without_keys_and_allow_a_shared_outpoint() {
-            let mut v = standing_file();
             let next_key = "ab".repeat(crate::mldsa::PUBLIC_KEY_LEN);
-            v["pqblock"]["next_key"] = json!(next_key);
-            let n = super::parse(&v).unwrap();
-            assert_eq!(n.pqblock_next_key, Some(next_key.as_str()));
-            let s = n.standing.unwrap();
-            assert_eq!((n.v2_first_height, s.height), (55, 150));
-            assert_eq!((s.ec.len(), s.mldsa.len()), (1, 1));
-            assert_eq!(s.ec[0].outpoint, format!("{}:0", "cd".repeat(32)));
-            assert_eq!(s.mldsa[0].outpoint, format!("{}:1", "ef".repeat(32)));
-            assert!(s.ec[0].key.is_none() && s.mldsa[0].key.is_none());
-            let mut v = v.clone();
-            v.as_object_mut().unwrap().remove("v2_first_height");
-            v["standing_tripwires"]["mldsa"] = v["standing_tripwires"]["ec"].clone();
-            let n = super::parse(&v).unwrap();
-            assert_eq!(n.v2_first_height, 1);
-            assert_eq!(n.standing.unwrap().ec, n.standing.unwrap().mldsa);
-            // Each group accepts its full limit, independently.
-            for group in ["ec", "mldsa"] {
-                v["standing_tripwires"][group] = json!((0..16).map(|i| format!("{}:{i}", "cd".repeat(32))).collect::<Vec<_>>());
+            for expected_next_key in [None, Some(next_key.as_str())] {
+                let mut v = standing_file();
+                if let Some(next_key) = expected_next_key {
+                    v["pqblock"]["next_key"] = json!(next_key);
+                }
+                let n = super::parse(&v).unwrap();
+                assert_eq!(n.pqblock_next_key, expected_next_key);
+                let s = n.standing.unwrap();
+                assert_eq!((n.v2_first_height, s.height), (55, 150));
+                assert_eq!((s.ec.len(), s.mldsa.len()), (1, 1));
+                assert_eq!(s.ec[0].outpoint, format!("{}:0", "cd".repeat(32)));
+                assert_eq!(s.mldsa[0].outpoint, format!("{}:1", "ef".repeat(32)));
+                assert!(s.ec[0].key.is_none() && s.mldsa[0].key.is_none());
+                let mut v = v.clone();
+                v.as_object_mut().unwrap().remove("v2_first_height");
+                v["standing_tripwires"]["mldsa"] = v["standing_tripwires"]["ec"].clone();
+                let n = super::parse(&v).unwrap();
+                assert_eq!(n.pqblock_next_key, expected_next_key);
+                assert_eq!(n.v2_first_height, 1);
+                assert_eq!(n.standing.unwrap().ec, n.standing.unwrap().mldsa);
+                // Each group accepts its full limit, independently.
+                for group in ["ec", "mldsa"] {
+                    v["standing_tripwires"][group] = json!((0..16).map(|i| format!("{}:{i}", "cd".repeat(32))).collect::<Vec<_>>());
+                }
+                let n = super::parse(&v).unwrap();
+                assert_eq!(n.pqblock_next_key, expected_next_key);
+                let s = n.standing.unwrap();
+                assert_eq!((s.ec.len(), s.mldsa.len()), (16, 16));
             }
-            let s = super::parse(&v).unwrap().standing.unwrap();
-            assert_eq!((s.ec.len(), s.mldsa.len()), (16, 16));
         }
 
         #[test]
