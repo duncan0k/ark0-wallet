@@ -56,7 +56,7 @@ const overview = {
 const info = { version: '0', api: '', explorer: '', faucet: '', target: '', fee_rate: 2, costs: [] };
 const plan = (id, signature, extra = {}) => ({
   id, from: 'pq2', signature, to: addr('t'), send: 100000, fee: signature === 'mldsa44' ? 4000 : 8400, change: 0, inputs: 1, vsize: 2000, size: 8000,
-  fee_rate: 2, left: 0, truncated: false, to_self: false, replaces: 0, went_out: false, unclear_elsewhere: false, unrecorded: false,
+  fee_rate: 2, left: 0, truncated: false, to_self: false, replaces: 0, went_out: false, went_out_mined: false, unclear_elsewhere: false, elsewhere_mined: false, unrecorded: false,
   one_source: false, sources_disagree: false,
   pq2: { address: pq2Address, mldsa44_allowed: true, mldsa44_reason: null, witness_bytes: 3795, several_coins: false, staying_coins: 0,
     staying_sats: 0, change_address: null, change_blocked: false, rebuilt_from: null, ...extra },

@@ -252,8 +252,8 @@ export function ReviewDialog({ plan, all, onClose, onSent }: { plan: SendPlan; a
       {plan.to_self && <Notice tone="info">{s.toSelf}</Notice>}
       {plan.left > 0 && <Notice tone="warn">{fill(s.leftOut, { n: plan.left })}</Notice>}
       {all && plan.truncated && <Notice tone="warn">{s.truncatedAll}</Notice>}
-      {plan.went_out && <Notice tone="warn">{s.wentOut}</Notice>}
-      {plan.unclear_elsewhere && <Notice tone="warn">{s.unclearElsewhere}</Notice>}
+      {plan.went_out && <Notice tone="warn">{plan.went_out_mined ? s.wentOutMined : s.wentOut}</Notice>}
+      {plan.unclear_elsewhere && <Notice tone="warn">{plan.elsewhere_mined ? s.minedElsewhere : s.unclearElsewhere}</Notice>}
       {plan.unrecorded && <Notice tone="warn">{s.unrecorded}</Notice>}
       {plan.one_source && <Notice tone="warn">{s.oneSource}</Notice>}
       {plan.sources_disagree && <Notice tone="warn">{s.sourcesDisagree}</Notice>}

@@ -2,7 +2,7 @@
 //! (`RELEASE`). A build with the `privnet` feature, for tests on a private network only, reads them once
 //! at startup from the JSON file that `ARK0_PRIVNET_CONFIG` names, and keeps its files under an app
 //! identifier of its own: it never opens or writes a release wallet's files.
-use crate::chain::{H4T, H5, MLDSA44_HEIGHT, P2MR_HEIGHT, PQBLOCK_HEIGHT, PQBLOCK_KEY, SLHDSA128S_HEIGHT, TRIPWIRE_HEIGHT, V2_FIRST_HEIGHT};
+use crate::chain::{H4T, H5, MLDSA44_HEIGHT, P2MR_HEIGHT, PQBLOCK_HEIGHT, PQBLOCK_KEY, PQBLOCK_NEXT_KEY, SLHDSA128S_HEIGHT, TRIPWIRE_HEIGHT, V2_FIRST_HEIGHT};
 use crate::keys::ARK0_CHALLENGE;
 
 /// The parameters of a network: its signet challenge, the two API bases, the buried heights, the lattice
@@ -23,6 +23,7 @@ pub struct Network {
     pub standing: Option<Standing>,
     pub pqblock_height: u32,
     pub pqblock_key: &'static str,
+    pub pqblock_next_key: Option<&'static str>,
 }
 
 /// An outpoint and its pinned x-only key (EC) or key SHA-256 (ML-DSA-44), when fixed by the network.
@@ -71,6 +72,7 @@ pub const RELEASE: Network = Network {
     standing: Some(Standing { height: H5, ec: &ARK0_STANDING_EC, mldsa: &ARK0_STANDING_MLDSA }),
     pqblock_height: PQBLOCK_HEIGHT,
     pqblock_key: PQBLOCK_KEY,
+    pqblock_next_key: if PQBLOCK_NEXT_KEY.is_empty() { None } else { Some(PQBLOCK_NEXT_KEY) },
 };
 
 /// The network of this build: Ark-0 unless the `privnet` feature is on.
@@ -110,7 +112,8 @@ pub mod privnet {
     /// Reads the file `ARK0_PRIVNET_CONFIG` names, once. The file:
     /// {"api_bases": [a, b], "signet_challenge": hex, "heights": {"p2mr", "mldsa44", "tripwire",
     /// "slhdsa128s", "p2mr_lattice_tripwire"}, "lattice_tripwires": ["txid:vout", ...],
-    /// "pqblock": {"height", "key": hex or null}}. Optional: "v2_first_height" (at least 1, default 1),
+    /// "pqblock": {"height", "key": hex or null, "next_key": optional hex or null}}.
+    /// Block keys are lowercase hex of 1,312 bytes. Optional: "v2_first_height" (at least 1, default 1),
     /// and both "heights.p2mr_standing" and "standing_tripwires": {"ec": [...], "mldsa": [...]}, each
     /// group 1 to 16 distinct outpoints without pinned keys. The standing height must be at least
     /// "tripwire" and "slhdsa128s". A base is https://, or http:// to 127.0.0.1.
@@ -165,7 +168,7 @@ pub mod privnet {
         Ok(Box::leak(pins.into_boxed_slice()))
     }
 
-    pub(super) fn parse(v: &Value) -> Result<Network, String> {
+    pub(crate) fn parse(v: &Value) -> Result<Network, String> {
         let bases = v.get("api_bases").and_then(Value::as_array).filter(|b| b.len() == 2).ok_or("api_bases: two bases")?;
         let heights = v.get("heights").ok_or("heights")?;
         let h = |name: &str| -> Result<u32, String> {
@@ -211,6 +214,10 @@ pub mod privnet {
             None | Some(Value::Null) => super::RELEASE.pqblock_key,
             key => hex_of(key, "pqblock.key", Some(crate::mldsa::PUBLIC_KEY_LEN))?,
         };
+        let pqblock_next_key = match pqblock.get("next_key") {
+            None | Some(Value::Null) => None,
+            key => Some(hex_of(key, "pqblock.next_key", Some(crate::mldsa::PUBLIC_KEY_LEN))?),
+        };
         let network = Network {
             challenge: hex_of(v.get("signet_challenge"), "signet_challenge", None)?,
             api_bases: [base(&bases[0])?, base(&bases[1])?],
@@ -224,6 +231,7 @@ pub mod privnet {
             standing,
             pqblock_height,
             pqblock_key,
+            pqblock_next_key,
         };
         if network.challenge == super::RELEASE.challenge {
             return Err("signet_challenge: Ark-0's; this build is for a private network".into());
@@ -290,13 +298,17 @@ pub mod privnet {
                 let n = super::parse(&v).unwrap();
                 assert_eq!((n.v2_first_height, n.standing), (1, None));
                 assert_eq!((n.pqblock_height, n.pqblock_key), (1_000_000, crate::net::RELEASE.pqblock_key));
+                assert_eq!(n.pqblock_next_key, None);
             }
         }
 
         #[test]
         fn standing_files_pin_outpoints_without_keys_and_allow_a_shared_outpoint() {
-            let v = standing_file();
+            let mut v = standing_file();
+            let next_key = "ab".repeat(crate::mldsa::PUBLIC_KEY_LEN);
+            v["pqblock"]["next_key"] = json!(next_key);
             let n = super::parse(&v).unwrap();
+            assert_eq!(n.pqblock_next_key, Some(next_key.as_str()));
             let s = n.standing.unwrap();
             assert_eq!((n.v2_first_height, s.height), (55, 150));
             assert_eq!((s.ec.len(), s.mldsa.len()), (1, 1));
@@ -380,6 +392,29 @@ pub mod privnet {
                     v["standing_tripwires"][group] = bad.clone();
                     assert!(super::parse(&v).is_err(), "{group}: {bad}");
                 }
+            }
+        }
+
+        #[test]
+        fn optional_next_block_key_is_checked() {
+            let mut v = json!({
+                "api_bases": ["http://127.0.0.1:1", "http://127.0.0.1:2"],
+                "signet_challenge": "51",
+                "heights": {"p2mr": 1, "mldsa44": 2, "tripwire": 3, "slhdsa128s": 4, "p2mr_lattice_tripwire": 5},
+                "lattice_tripwires": [format!("{}:0", "ab".repeat(32))],
+                "pqblock": {"height": 20, "key": null}
+            });
+            assert_eq!(super::parse(&v).unwrap().pqblock_next_key, None);
+            v["pqblock"]["next_key"] = serde_json::Value::Null;
+            assert_eq!(super::parse(&v).unwrap().pqblock_next_key, None);
+            let valid = "ab".repeat(crate::mldsa::PUBLIC_KEY_LEN);
+            v["pqblock"]["next_key"] = json!(valid);
+            assert_eq!(super::parse(&v).unwrap().pqblock_next_key, Some(valid.as_str()));
+            for bad in ["ab".repeat(crate::mldsa::PUBLIC_KEY_LEN - 1), valid.to_uppercase(),
+                "gg".repeat(crate::mldsa::PUBLIC_KEY_LEN), String::new()]
+            {
+                v["pqblock"]["next_key"] = json!(bad);
+                assert!(super::parse(&v).unwrap_err().contains("pqblock.next_key"));
             }
         }
 

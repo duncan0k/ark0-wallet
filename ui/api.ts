@@ -95,7 +95,9 @@ export interface SendPlan {
   to_self: boolean;
   replaces: number;
   went_out: boolean;
+  went_out_mined: boolean;
   unclear_elsewhere: boolean;
+  elsewhere_mined: boolean;
   unrecorded: boolean;
   one_source: boolean;
   sources_disagree: boolean;

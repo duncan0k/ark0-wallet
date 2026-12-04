@@ -45,10 +45,12 @@ The wallet asks two independently hosted copies of the same API, on different ma
 
 - Spendable coins are those both list; coins being spent are those either lists. A payment is sent to both.
   When only one answers, or the two disagree, the review and the system dialog say so.
-- A payment counts as settled only when six confirmations are proven by the network's block signatures. From
-  height 20000 every Ark-0 block carries an ML-DSA-44 signature by a fixed key, which the wallet pins
-  (SHA-256 of the key: `eee8548f51f25492de3ae430b7ce7ec549edfaa663b8f577f026ce0498fdd6ad`). The wallet checks
-  the headers, the merkle branches and the signatures itself.
+- A payment counts as settled only when six confirmations are proven by the network's block
+  signatures. From height 20000 every Ark-0 block carries an ML-DSA-44 signature. The wallet pins two
+  keys and accepts a block signed with either: the key in use from height 20000 (SHA-256 of the key:
+  `eee8548f51f25492de3ae430b7ce7ec549edfaa663b8f577f026ce0498fdd6ad`) and the key the network's
+  planned change of block keys moves to (SHA-256 of the key: `149064210fb9a5d18886d49c9924b05a1c00bd4dba9d773aa8539d00c683e6e9`). The wallet checks the
+  headers, the merkle branches and the signatures itself.
 - The deployment heights of the network's rules are pinned too. An API that reports others is not describing
   Ark-0, and the wallet does not use it.
 

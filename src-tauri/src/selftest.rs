@@ -77,6 +77,23 @@ pub fn run() -> Report {
     let mut checks = Vec::new();
     let mut timings = Vec::new();
 
+    let network = &crate::net::RELEASE;
+    let mut pinned_ok = true;
+    let detail = [("P", Some(network.pqblock_key)), ("N", network.pqblock_next_key)]
+        .into_iter().map(|(name, key)| {
+            match key {
+                None => format!("{name}: not pinned"),
+                Some(key) => match hex::decode(key) {
+                    Ok(bytes) if bytes.len() == mldsa::PUBLIC_KEY_LEN => format!("{name}: {}", sha256_hex(&bytes)),
+                    _ => {
+                        pinned_ok = false;
+                        format!("{name}: invalid ML-DSA-44 public key")
+                    }
+                },
+            }
+        }).collect::<Vec<_>>().join(", ");
+    check(&mut checks, "pqblock_pinned_keys", pinned_ok, detail);
+
     // --- ML-DSA-44 ---
     let seed: [u8; 32] = core::array::from_fn(|i| i as u8);
     let mut message = [0u8; 32];
