@@ -100,6 +100,65 @@ impl Transaction {
         out
     }
 
+    /// Decode a segwit vector transaction with empty scriptSigs, as represented by this type.
+    #[cfg(test)]
+    pub(crate) fn decode_segwit_hex(hex: &str) -> Option<Self> {
+        fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+            let (head, tail) = bytes.split_at_checked(len)?;
+            *bytes = tail;
+            Some(head)
+        }
+
+        fn read<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+            take(bytes, N)?.try_into().ok()
+        }
+
+        fn read_size(bytes: &mut &[u8]) -> Option<usize> {
+            let [prefix] = read(bytes)?;
+            let (size, min) = match prefix {
+                0xfd => (u64::from(u16::from_le_bytes(read(bytes)?)), 0xfd),
+                0xfe => (u64::from(u32::from_le_bytes(read(bytes)?)), 0x1_0000),
+                0xff => (u64::from_le_bytes(read(bytes)?), 0x1_0000_0000),
+                n => (u64::from(n), 0),
+            };
+            if size < min { return None; }
+            usize::try_from(size).ok()
+        }
+
+        fn read_element(bytes: &mut &[u8]) -> Option<Vec<u8>> {
+            let len = read_size(bytes)?;
+            Some(take(bytes, len)?.to_vec())
+        }
+
+        let data = hex::decode(hex).ok()?;
+        let mut bytes = data.as_slice();
+        let version = u32::from_le_bytes(read(&mut bytes)?);
+        if read::<2>(&mut bytes)? != [0, 1] { return None; }
+
+        let mut inputs = Vec::new();
+        for _ in 0..read_size(&mut bytes)? {
+            let txid = read(&mut bytes)?;
+            let vout = u32::from_le_bytes(read(&mut bytes)?);
+            if read_size(&mut bytes)? != 0 { return None; }
+            let sequence = u32::from_le_bytes(read(&mut bytes)?);
+            inputs.push(TxIn { prevout: OutPoint { txid, vout }, sequence, witness: Vec::new() });
+        }
+        let mut outputs = Vec::new();
+        for _ in 0..read_size(&mut bytes)? {
+            let sats = u64::from_le_bytes(read(&mut bytes)?);
+            let script_pubkey = read_element(&mut bytes)?;
+            outputs.push(TxOut { sats, script_pubkey });
+        }
+        for input in &mut inputs {
+            for _ in 0..read_size(&mut bytes)? {
+                input.witness.push(read_element(&mut bytes)?);
+            }
+        }
+        let lock_time = u32::from_le_bytes(read(&mut bytes)?);
+        if !bytes.is_empty() || inputs.iter().all(|input| input.witness.is_empty()) { return None; }
+        Some(Self { version, inputs, outputs, lock_time })
+    }
+
     /// In serialization order; `display_hex` shows it.
     pub fn txid(&self) -> [u8; 32] {
         hash256(&self.encode(false))

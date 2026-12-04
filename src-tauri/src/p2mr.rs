@@ -14,6 +14,12 @@
 //! (`<SLH-DSA-SHA2-128s key> OP_CHECKSLHDSA128S`), both leaf version 0xe2. Once any of the network's lattice
 //! tripwires is spent, ML-DSA-44 checks in 0xe2 leaves fail; the SLH-DSA leaf is never disabled. p2mr-ts's
 //! pq2 module is the reference, and `tests/vectors/pq2.json` holds its vectors.
+//!
+//! Derivation version 2 has three templates with fresh keys at each output position. c0-pq2 and
+//! e2-pq2 put S1 and SLH1 at depth one, at leaf versions 0xc0 and 0xe2 respectively. e4-hybrid3
+//! uses leaf version 0xe4, with Schnorr at depth one and S1 and SLH1 paired at depth two. The app
+//! does not use these trees yet.
+use crate::keys_v2;
 use bech32::{Fe32, Hrp};
 use sha2::{Digest, Sha256};
 
@@ -21,6 +27,8 @@ pub const LEAF_VERSION: u8 = 0xc0;
 pub const TRIPWIRED_LEAF_VERSION: u8 = 0xe0;
 /// The leaf version of the pq2 template: its control blocks start with 0xe3.
 pub const LATTICE_TRIPWIRED_LEAF_VERSION: u8 = 0xe2;
+/// The leaf version of e4-hybrid3: its control blocks start with 0xe5.
+pub const STANDING_LEAF_VERSION: u8 = 0xe4;
 /// The sibling of a template leaf: `OP_RETURN`, which can only fail.
 pub const FAIL_LEAF: [u8; 1] = [0x6a];
 pub const OP_CHECKMLDSA44: u8 = 0xf0;
@@ -130,22 +138,25 @@ pub struct Leaf {
     pub script: Vec<u8>,
     pub version: u8,
     pub hash: [u8; 32],
-    /// leaf version | 1, then the sibling's hash: every tree here is two leaves at depth one.
+    /// Leaf version | 1, followed by sibling hashes from the leaf toward the root.
     pub control_block: Vec<u8>,
+}
+
+fn control_block(version: u8, siblings: &[[u8; 32]]) -> Vec<u8> {
+    let mut block = Vec::with_capacity(1 + 32 * siblings.len());
+    block.push(version | 1);
+    for sibling in siblings {
+        block.extend_from_slice(sibling);
+    }
+    block
 }
 
 /// The root of two leaves at depth one, and each leaf with its control block.
 fn pair(a: Vec<u8>, b: Vec<u8>, version: u8) -> ([u8; 32], Leaf, Leaf) {
     let (ha, hb) = (leaf_hash(&a, version), leaf_hash(&b, version));
-    let control = |sibling: &[u8; 32]| {
-        let mut c = Vec::with_capacity(33);
-        c.push(version | 1);
-        c.extend_from_slice(sibling);
-        c
-    };
     let root = branch_hash(&ha, &hb);
-    let la = Leaf { control_block: control(&hb), script: a, version, hash: ha };
-    let lb = Leaf { control_block: control(&ha), script: b, version, hash: hb };
+    let la = Leaf { control_block: control_block(version, &[hb]), script: a, version, hash: ha };
+    let lb = Leaf { control_block: control_block(version, &[ha]), script: b, version, hash: hb };
     (root, la, lb)
 }
 
@@ -162,7 +173,7 @@ pub fn is_p2mr(script_pubkey: &[u8]) -> bool {
     script_pubkey.len() == 34 && script_pubkey[0] == 0x52 && script_pubkey[1] == 0x20
 }
 
-/// The bech32m address of a merkle root: `tb1z…`.
+/// The bech32m address of a merkle root starts with `tb1z`.
 pub fn address(root: &[u8; 32]) -> String {
     let hrp = Hrp::parse(HRP).expect("a valid prefix");
     bech32::segwit::encode(hrp, Fe32::Z, root).expect("a 32-byte witness v2 program encodes")
@@ -238,6 +249,61 @@ impl Template {
             Path::Schnorr => self.schnorr_leaf.as_ref(),
             Path::Mldsa44 => self.mldsa44_leaf.as_ref(),
             Path::Slhdsa128s => self.slhdsa128s_leaf.as_ref(),
+        }
+    }
+}
+
+/// The public tree of an output at derivation version 2.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct V2Tree {
+    pub template: keys_v2::Template,
+    pub root: [u8; 32],
+    pub script_pubkey: Vec<u8>,
+    pub address: String,
+    pub schnorr_leaf: Option<Leaf>,
+    pub mldsa44_leaf: Leaf,
+    pub slhdsa128s_leaf: Leaf,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl V2Tree {
+    fn new(template: keys_v2::Template, root: [u8; 32], schnorr_leaf: Option<Leaf>, mldsa44_leaf: Leaf, slhdsa128s_leaf: Leaf) -> Self {
+        Self { template, root, script_pubkey: script_pubkey(&root), address: address(&root), schnorr_leaf, mldsa44_leaf, slhdsa128s_leaf }
+    }
+
+    pub fn c0_pq2(mldsa44_key: &[u8; MLDSA44_PUBLIC_KEY_LEN], slhdsa128s_key: &[u8; SLHDSA128S_PUBLIC_KEY_LEN]) -> Self {
+        let (root, ml, slh) = pair(mldsa44_leaf_script(mldsa44_key), slhdsa128s_leaf_script(slhdsa128s_key), LEAF_VERSION);
+        Self::new(keys_v2::Template::C0Pq2, root, None, ml, slh)
+    }
+
+    pub fn e2_pq2(mldsa44_key: &[u8; MLDSA44_PUBLIC_KEY_LEN], slhdsa128s_key: &[u8; SLHDSA128S_PUBLIC_KEY_LEN]) -> Self {
+        let (root, ml, slh) = pair(mldsa44_leaf_script(mldsa44_key), slhdsa128s_leaf_script(slhdsa128s_key), LATTICE_TRIPWIRED_LEAF_VERSION);
+        Self::new(keys_v2::Template::E2Pq2, root, None, ml, slh)
+    }
+
+    pub fn e4_hybrid3(xonly: &[u8; 32], mldsa44_key: &[u8; MLDSA44_PUBLIC_KEY_LEN], slhdsa128s_key: &[u8; SLHDSA128S_PUBLIC_KEY_LEN]) -> Self {
+        let version = STANDING_LEAF_VERSION;
+        let a = schnorr_leaf_script(xonly);
+        let b = mldsa44_leaf_script(mldsa44_key);
+        let c = slhdsa128s_leaf_script(slhdsa128s_key);
+        let ha = leaf_hash(&a, version);
+        let hb = leaf_hash(&b, version);
+        let hc = leaf_hash(&c, version);
+        let hbc = branch_hash(&hb, &hc);
+        let root = branch_hash(&ha, &hbc);
+        let schnorr = Leaf { script: a, version, hash: ha, control_block: control_block(version, &[hbc]) };
+        let ml = Leaf { script: b, version, hash: hb, control_block: control_block(version, &[hc, ha]) };
+        let slh = Leaf { script: c, version, hash: hc, control_block: control_block(version, &[hb, ha]) };
+        Self::new(keys_v2::Template::E4Hybrid3, root, Some(schnorr), ml, slh)
+    }
+
+    /// The leaf a spend along `path` runs, if this template has one.
+    pub fn leaf(&self, path: Path) -> Option<&Leaf> {
+        match path {
+            Path::Schnorr => self.schnorr_leaf.as_ref(),
+            Path::Mldsa44 => Some(&self.mldsa44_leaf),
+            Path::Slhdsa128s => Some(&self.slhdsa128s_leaf),
         }
     }
 }
@@ -323,6 +389,163 @@ pub(crate) mod tests {
         assert_eq!(sha(&leaf.script), v["leaf_script_sha256"].as_str().unwrap());
         assert_eq!(hex::encode(leaf.hash), v["leaf_hash"].as_str().unwrap());
         assert_eq!(hex::encode(&leaf.control_block), v["control_block"].as_str().unwrap());
+    }
+
+    #[test]
+    fn m5_trees_and_spends_match_the_reference() {
+        use crate::keys_v2::Template as V2Template;
+        use crate::tx::{mldsa44_witness, schnorr_witness, script_path_sighash, slhdsa128s_witness, Transaction, TxOut};
+        use crate::{mldsa, slhdsa};
+        use sha2::Sha512;
+
+        // Byte-for-byte copies of vectors/m5 from p2mr-ts at commit 8434bb7.
+        let cases = [
+            (V2Template::C0Pq2, include_str!("../tests/vectors/m5/p2mr_m5_c0_pq2.json"),
+                "16dc6d20795f7ae6f6327523cb4f5e9bba92b6f1c582e0bcb63fd6e1c1c97050"),
+            (V2Template::E2Pq2, include_str!("../tests/vectors/m5/p2mr_m5_e2_pq2.json"),
+                "fe047c2ed4172cfaa612e2d751ef2069e5d2382e17230edd6fa686e228de7d3a"),
+            (V2Template::E4Hybrid3, include_str!("../tests/vectors/m5/p2mr_m5_hybrid3.json"),
+                "87ce1a6a67be336eb704e779aa5ff3f97875d783c04298fba99648d5e80228e2"),
+        ];
+
+        for (template, json, digest) in cases {
+            assert_eq!(sha(json.as_bytes()), digest, "{}", template.name());
+            let vector: Value = serde_json::from_str(json).unwrap();
+            let keys = &vector["keys"];
+            let label = |algorithm: &str| keys[algorithm]["label"].as_str().unwrap().as_bytes();
+            let ml = mldsa::keypair_from_seed(&Sha256::digest(label("mldsa44")).into()).unwrap();
+            let slh_seed = Sha512::digest(label("slhdsa128s"));
+            let slh = slhdsa::keypair_from_seed(slh_seed[..48].try_into().unwrap()).unwrap();
+            assert_eq!(keys["mldsa44"]["seed"], "SHA256(label)");
+            assert_eq!(keys["slhdsa128s"]["seed"], "SHA512(label)[0..48]");
+            assert_eq!(sha(&ml.public[..]), keys["mldsa44"]["publicKeySha256"].as_str().unwrap());
+            assert_eq!(slh.public.as_slice(), h(&keys["slhdsa128s"]["publicKey"]).as_slice());
+
+            let hybrid = template == V2Template::E4Hybrid3;
+            let ec = hybrid.then(|| {
+                assert_eq!(keys["schnorr"]["secret"], "SHA256(label)");
+                let pair = secp256k1::Keypair::from_secret_bytes(Sha256::digest(label("schnorr")).into()).unwrap();
+                assert_eq!(pair.x_only_public_key().0.to_string(), keys["schnorr"]["xonlyPublicKey"].as_str().unwrap());
+                pair
+            });
+            let tree = match template {
+                V2Template::C0Pq2 => V2Tree::c0_pq2(&ml.public, &slh.public),
+                V2Template::E2Pq2 => V2Tree::e2_pq2(&ml.public, &slh.public),
+                V2Template::E4Hybrid3 => {
+                    let xonly = ec.as_ref().unwrap().x_only_public_key().0.to_byte_array();
+                    V2Tree::e4_hybrid3(&xonly, &ml.public, &slh.public)
+                }
+            };
+            assert_eq!(tree.template, template);
+            let expected = &vector["tree"];
+            assert_eq!(hex::encode(tree.root), expected["merkleRoot"].as_str().unwrap());
+            assert_eq!(tree.script_pubkey, h(&expected["scriptPubKey"]));
+            assert_eq!(tree.address, expected["signetAddress"].as_str().unwrap());
+            let regtest = bech32::segwit::encode(Hrp::parse("bcrt").unwrap(), Fe32::Z, &tree.root).unwrap();
+            assert_eq!(regtest, expected["regtestAddress"].as_str().unwrap());
+
+            let two_paths = [Path::Mldsa44, Path::Slhdsa128s];
+            let three_paths = [Path::Schnorr, Path::Mldsa44, Path::Slhdsa128s];
+            let paths: &[Path] = if hybrid { &three_paths } else { &two_paths };
+            if hybrid {
+                let branch = branch_hash(&tree.mldsa44_leaf.hash, &tree.slhdsa128s_leaf.hash);
+                assert_eq!(hex::encode(branch), expected["branchBC"].as_str().unwrap());
+                assert_eq!(&tree.leaf(Path::Schnorr).unwrap().control_block[1..], &branch[..]);
+            } else {
+                assert!(expected.get("branchBC").is_none());
+                assert!(tree.leaf(Path::Schnorr).is_none());
+            }
+            if template == V2Template::E2Pq2 {
+                let legacy = Template::pq2(&ml.public, &slh.public);
+                assert_eq!(tree.root, legacy.root);
+                assert_eq!(tree.script_pubkey, legacy.script_pubkey);
+                assert_eq!(tree.address, legacy.address);
+                for path in three_paths {
+                    assert_eq!(tree.leaf(path), legacy.leaf(path));
+                }
+            }
+
+            let leaves = expected["leaves"].as_array().unwrap();
+            assert_eq!(leaves.len(), paths.len());
+            let spend = &vector["spend"];
+            let signed_hex = spend["tx"].as_str().unwrap();
+            let signed = Transaction::decode_segwit_hex(signed_hex).unwrap();
+            assert_eq!(hex::encode(signed.encode(true)), signed_hex);
+            assert!(Transaction::decode_segwit_hex(&format!("{signed_hex}00")).is_none());
+            assert!(Transaction::decode_segwit_hex(&signed_hex[..signed_hex.len() - 2]).is_none());
+            let mut unsigned = signed.clone();
+            for input in &mut unsigned.inputs {
+                input.witness.clear();
+            }
+            let mut rebuilt = unsigned.clone();
+            let spent: Vec<_> = spend["spentOutputs"].as_array().unwrap().iter().map(|output| {
+                let script_pubkey = h(&output["scriptPubKey"]);
+                assert_eq!(script_pubkey, tree.script_pubkey);
+                TxOut { sats: output["amount"].as_u64().unwrap(), script_pubkey }
+            }).collect();
+            let inputs = spend["inputs"].as_array().unwrap();
+            assert_eq!(inputs.len(), paths.len());
+            assert_eq!(signed.inputs.len(), paths.len());
+            assert_eq!(spent.len(), paths.len());
+
+            for (i, &path) in paths.iter().enumerate() {
+                let leaf = tree.leaf(path).unwrap();
+                let (script_template, spend_path, key_version, witness_size) = match path {
+                    Path::Schnorr => ("schnorr", "schnorr", SCHNORR_KEY_VERSION, 135),
+                    Path::Mldsa44 => ("S1", "s1", MLDSA44_KEY_VERSION, if hybrid { 3_827 } else { 3_795 }),
+                    Path::Slhdsa128s => ("SLH1", "slh1", SLHDSA128S_KEY_VERSION, if hybrid { 8_004 } else { 7_972 }),
+                };
+                let name = ["A", "B", "C"][i];
+                let depth = if hybrid && path != Path::Schnorr { 2 } else { 1 };
+                let v = &leaves[i];
+                assert_eq!(v["name"], name);
+                assert_eq!(v["template"], script_template);
+                assert_eq!(v["depth"].as_u64().unwrap(), depth as u64);
+                assert_eq!(leaf.control_block.len(), 1 + 32 * depth);
+                assert_eq!(u64::from(leaf.version), expected["leafVersion"].as_u64().unwrap());
+                assert_eq!(hex::encode(&leaf.control_block[..1]), expected["controlByte"].as_str().unwrap());
+                assert_eq!(leaf.script, h(&v["script"]));
+                assert_eq!(leaf.hash.as_slice(), h(&v["leafHash"]).as_slice());
+                assert_eq!(leaf.control_block, h(&v["controlBlock"]));
+
+                let input = &inputs[i];
+                assert_eq!(input["inputIndex"].as_u64().unwrap(), i as u64);
+                assert_eq!(input["path"], spend_path);
+                assert_eq!(input["leaf"], name);
+                assert_eq!(input["keyVersion"].as_u64().unwrap(), u64::from(key_version));
+                assert_eq!(input["hashType"].as_u64().unwrap(), 0);
+                let message = script_path_sighash(&unsigned, i, &spent, &leaf.hash, key_version);
+                assert_eq!(message.as_slice(), h(&input["sigHash"]).as_slice());
+                let (signature, witness) = match path {
+                    Path::Schnorr => {
+                        let sig = secp256k1::schnorr::sign_with_aux_rand(&message, ec.as_ref().unwrap(), &[0; 32]).to_byte_array();
+                        (sig.to_vec(), schnorr_witness(&sig, leaf))
+                    }
+                    Path::Mldsa44 => {
+                        let sig = mldsa::sign_deterministic(&message, MLDSA44_CONTEXT, &ml.secret).unwrap();
+                        (sig.to_vec(), mldsa44_witness(&sig, leaf))
+                    }
+                    Path::Slhdsa128s => {
+                        let sig = slhdsa::sign_known_answer(&message, SLHDSA128S_CONTEXT, &slh.secret).unwrap();
+                        (sig.to_vec(), slhdsa128s_witness(&sig[..], leaf))
+                    }
+                };
+                assert_eq!(signature, h(&input["signature"]));
+                let expected_witness: Vec<_> = input["witness"].as_array().unwrap().iter().map(h).collect();
+                assert_eq!(signed.inputs[i].witness, expected_witness);
+                assert_eq!(witness, expected_witness);
+                let mut serialized = Vec::new();
+                compact_size(witness.len(), &mut serialized);
+                for element in &witness {
+                    compact_size(element.len(), &mut serialized);
+                    serialized.extend_from_slice(element);
+                }
+                assert_eq!(serialized.len(), witness_size);
+                assert_eq!(serialized.len() as u64, input["witnessSize"].as_u64().unwrap());
+                rebuilt.inputs[i].witness = witness;
+            }
+            assert_eq!(hex::encode(rebuilt.encode(true)), signed_hex);
+        }
     }
 
     #[test]

@@ -319,11 +319,27 @@ pub fn slhdsa128s(roots: &Roots, p: Position) -> Result<slhdsa::KeyPair, Error> 
     slhdsa::keypair_from_seed(&seed48).map_err(|_| Error::Slhdsa128s)
 }
 
+/// Derive the public tree for one output position, dropping each key pair after reading its public key.
+pub fn tree(roots: &Roots, p: Position) -> Result<crate::p2mr::V2Tree, Error> {
+    use crate::p2mr::V2Tree;
+
+    let ml = mldsa44(roots, p)?.public;
+    let slh = slhdsa128s(roots, p)?.public;
+    Ok(match p.template {
+        Template::C0Pq2 => V2Tree::c0_pq2(&ml, &slh),
+        Template::E2Pq2 => V2Tree::e2_pq2(&ml, &slh),
+        Template::E4Hybrid3 => {
+            let xonly = schnorr(roots, p)?.xonly().to_byte_array();
+            V2Tree::e4_hybrid3(&xonly, &ml, &slh)
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::keys::{SecretBytes, ARK0_CHALLENGE};
-    use crate::p2mr::{MLDSA44_CONTEXT, SLHDSA128S_CONTEXT};
+    use crate::p2mr::{Path, V2Tree, MLDSA44_CONTEXT, SLHDSA128S_CONTEXT};
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
 
@@ -350,6 +366,33 @@ mod tests {
         };
         Position::new(template, v["chain"].as_i64().unwrap(), v["index"].as_i64().unwrap()).unwrap()
     }
+
+    fn check_tree(tree: &V2Tree, v: &Value) {
+        assert_eq!(tree.template.name(), v["template"].as_str().unwrap());
+        equal_hex(&tree.root, &v["merkle_root"]);
+        equal_hex(&tree.script_pubkey, &v["script_pubkey"]);
+        assert_eq!(tree.address, v["address"].as_str().unwrap());
+
+        let mut leaves = Vec::new();
+        for (path, role) in [(Path::Schnorr, "schnorr"), (Path::Mldsa44, "mldsa44"), (Path::Slhdsa128s, "slhdsa128s")] {
+            if let Some(leaf) = tree.leaf(path) {
+                let mut expected = json!({
+                    "role": role,
+                    "leaf_version": format!("{:02x}", leaf.version),
+                    "leaf_hash": hex::encode(leaf.hash),
+                    "control_block": hex::encode(&leaf.control_block),
+                });
+                if path == Path::Mldsa44 {
+                    expected["script_sha256"] = json!(hex::encode(Sha256::digest(&leaf.script)));
+                } else {
+                    expected["script"] = json!(hex::encode(&leaf.script));
+                }
+                leaves.push(expected);
+            }
+        }
+        assert_eq!(Value::Array(leaves), v["leaves"]);
+    }
+
     fn check_outputs(roots: &Roots, outputs: &Value, signatures: bool) {
         assert_eq!(outputs.as_array().unwrap().len(), 12);
         let templates = [Template::C0Pq2, Template::E2Pq2, Template::E4Hybrid3];
@@ -357,6 +400,7 @@ mod tests {
         for (i, v) in outputs.as_array().unwrap().iter().enumerate() {
             let p = position(v);
             assert_eq!(p, Position::new(templates[i / 4], positions[i % 4].0, positions[i % 4].1).unwrap());
+            check_tree(&tree(roots, p).unwrap(), v);
             for algorithm in ["schnorr", "mldsa44", "slhdsa128s"] {
                 if algorithm == "schnorr" && p.template != Template::E4Hybrid3 {
                     assert!(v.get(algorithm).is_none());
@@ -402,8 +446,8 @@ mod tests {
 
     #[test]
     fn web_vector_pin_and_keys() {
-        // Byte-for-byte copy from the web wallet repository at commit 12d797b.
-        assert_eq!(hex::encode(Sha256::digest(WEB.as_bytes())), "d9a11114c7e5e72c35aa7e220e2bfcb3c3eb15eb2d7749541b60f6021ff8e494");
+        // Byte-for-byte copy of ark0/web-wallet-v2-vectors.json from bitcoin-p2mr-patches at 6fc6f61e.
+        assert_eq!(hex::encode(Sha256::digest(WEB.as_bytes())), "97f97343a7c92bb4b1e4810b95d6b491846b0c97a4b56780e433abcd43b609eb");
         let web: Value = serde_json::from_str(WEB).unwrap();
         assert_eq!(web["derivation"], 2);
         assert_eq!(web["signet_challenge"], ARK0_CHALLENGE);
@@ -480,7 +524,7 @@ mod tests {
         check_outputs(&fixed_roots(common), &common["outputs"], false);
         for (i, output) in common["outputs"].as_array().unwrap().iter().enumerate() {
             let other = &web["common"][0]["outputs"][i];
-            for field in ["template", "chain", "index", "schnorr", "mldsa44", "slhdsa128s"] {
+            for field in ["template", "chain", "index", "schnorr", "mldsa44", "slhdsa128s", "leaves", "merkle_root", "script_pubkey", "address"] {
                 assert_eq!(output.get(field), other.get(field));
             }
         }

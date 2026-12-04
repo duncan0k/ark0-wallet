@@ -190,11 +190,14 @@ pub fn run() -> Report {
                 hex::encode(&ec.s[..]) == "8dcce5af7fa01e4917400ee17df8cc8440cc6a1e9e895aaf640c3f051776bd62"
                     && ec.xonly().to_string() == "4e022b8644e409a1d06a0991f2833ef48043404c554875eb01cd1759bbf583a2"
                     && sha256_hex(&pq.public[..]) == "288e0cc2e281bac9fc7ead5d2b1979ac7f127827482fbd77af6e899d70136fbb"
+                    && crate::keys_v2::tree(&roots, p).is_ok_and(|tree| {
+                        tree.address == "tb1zxuyyyr7hmksgt2ks34k4g3z6d5ryjljjwezerm5yrgfdnv3c3etsz0v50v"
+                    })
             }
             _ => false,
         }
     });
-    check(&mut checks, "derivation_v2_common", v2_ok, "s, x-only key and ML-DSA public key match the web vectors");
+    check(&mut checks, "derivation_v2_common", v2_ok, "s, x-only key, ML-DSA public key and address match the web vectors");
     // --- the operating system's random generator, as mldsa-native sees it ---
     let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
     let ra = mldsa::pqw_randombytes(a.as_mut_ptr(), a.len());

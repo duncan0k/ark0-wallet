@@ -219,12 +219,21 @@ def tap_leaf(script, version=0xE2):
     return tagged("TapLeaf", bytes([version]) + compact_size(len(script)) + script)
 
 
-def pq2_root(mldsa44_pk, slh_pk):
+def pq_leaf_scripts(mldsa44_pk, slh_pk):
     s1 = (b"\x4d\x08\x02" + mldsa44_pk[:520] + b"\x4d\x08\x02" + mldsa44_pk[520:1040] + b"\x4d\x10\x01"
           + mldsa44_pk[1040:] + b"\xf0")
     slh1 = b"\x20" + slh_pk + b"\xf1"
-    a, b = sorted([tap_leaf(s1), tap_leaf(slh1)])
+    return s1, slh1
+
+
+def tap_branch(left, right):
+    a, b = sorted((left, right))
     return tagged("TapBranch", a + b)
+
+
+def pq2_root(mldsa44_pk, slh_pk):
+    s1, slh1 = pq_leaf_scripts(mldsa44_pk, slh_pk)
+    return tap_branch(tap_leaf(s1), tap_leaf(slh1))
 
 
 BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -349,11 +358,39 @@ def v2_mac(key, message):
     return hmac.new(key, message, hashlib.sha256).digest()
 
 
+def v2_tree(template, ml_pk, slh_pk, ec_pk):
+    version = {"c0-pq2": 0xC0, "e2-pq2": 0xE2, "e4-hybrid3": 0xE4}[template]
+    s1, slh1 = pq_leaf_scripts(ml_pk, slh_pk)
+    b, c = tap_leaf(s1, version), tap_leaf(slh1, version)
+    pq_branch = tap_branch(b, c)
+    if template == "e4-hybrid3":
+        schnorr = b"\x20" + ec_pk + b"\xac"
+        a = tap_leaf(schnorr, version)
+        root = tap_branch(a, pq_branch)
+        paths = [("schnorr", schnorr, a, pq_branch), ("mldsa44", s1, b, c + a), ("slhdsa128s", slh1, c, b + a)]
+    else:
+        root = pq_branch
+        paths = [("mldsa44", s1, b, c), ("slhdsa128s", slh1, c, b)]
+
+    leaves = []
+    for role, script, leaf_hash, siblings in paths:
+        leaf = {"role": role, "leaf_version": f"{version:02x}"}
+        if role == "mldsa44":
+            leaf["script_sha256"] = hashlib.sha256(script).hexdigest()
+        else:
+            leaf["script"] = script.hex()
+        leaf.update(leaf_hash=leaf_hash.hex(), control_block=(bytes([version | 1]) + siblings).hex())
+        leaves.append(leaf)
+    return {"leaves": leaves, "merkle_root": root.hex(), "script_pubkey": (b"\x52\x20" + root).hex(),
+            "address": p2mr_address(root)}
+
+
 def v2_outputs(ec_root, pq_root):
     outputs = []
     for template, algorithms in V2_TEMPLATES:
         for chain, index in V2_POSITIONS:
             row = {"template": template, "chain": chain, "index": index}
+            ec_pk = None
             for algorithm in algorithms:
                 label = f"ark0-wallet v2 {algorithm} {template} {chain}/{index}"
                 root = ec_root if algorithm == "schnorr" else pq_root
@@ -366,13 +403,17 @@ def v2_outputs(ec_root, pq_root):
                             break
                     else:
                         raise ValueError("no Schnorr key after 256 attempts")
-                    key_row.update(s=first.hex(), attempt=attempt, secret_key=secret.hex(), xonly=xonly(secret).hex())
+                    ec_pk = xonly(secret)
+                    key_row.update(s=first.hex(), attempt=attempt, secret_key=secret.hex(), xonly=ec_pk.hex())
                 elif algorithm == "mldsa44":
-                    key_row.update(xi=first.hex(), public_key_sha256=hashlib.sha256(mldsa44_public_key(first)).hexdigest())
+                    ml_pk = mldsa44_public_key(first)
+                    key_row.update(xi=first.hex(), public_key_sha256=hashlib.sha256(ml_pk).hexdigest())
                 else:
                     seed48 = (first + v2_mac(label.encode("ascii"), root + b"\x01"))[:48]
-                    key_row.update(seed48=seed48.hex(), public_key=slhdsa128s_public_key(seed48).hex())
+                    slh_pk = slhdsa128s_public_key(seed48)
+                    key_row.update(seed48=seed48.hex(), public_key=slh_pk.hex())
                 row[algorithm] = key_row
+            row.update(v2_tree(template, ml_pk, slh_pk, ec_pk))
             outputs.append(row)
     return outputs
 

@@ -85,6 +85,7 @@ against a running build (see the comment at its top).
   SLH-DSA-SHA2-128s from the vendored slhdsa-c at a0fc1ff2, BIP-340 from libsecp256k1), the encrypted wallet file, payment records, the two API clients, and the proof checks.
 - `ui/`: the interface (Preact).
 - `src-tauri/tests/vectors/derivation-v2.json` and `web-wallet-v2-vectors.json`: v2 derivation vectors; v1 opens existing addresses, and the app does not use v2 yet.
+- `src-tauri/tests/vectors/m5/`: p2mr-ts tree and spend vectors for the three v2 templates.
 - `tools/derivation/`: an independent implementation of the key derivation, which produces the test vectors.
 - `tools/vectors/`: the pq2 vectors made with p2mr-ts, and its check of spends the core signed
   (`node tools/vectors/run.mjs --pq2 <p2mr-ts checkout>`).
