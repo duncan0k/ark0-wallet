@@ -438,12 +438,17 @@ fn finish(plan: &Plan, tx: Transaction) -> Result<Signed, SignError> {
 
 /// Signs a plan with fresh randomness and checks the result against it.
 pub fn sign_plan(plan: &Plan, account: &Account, keys: &Keys) -> Result<Signed, SignError> {
-    let mut tx = unsigned_transaction(&plan.coins, &plan.outputs, plan.lock_time);
     let kind = account.kind();
+    if kind == Kind::Slh1
+        && (account.path != Path::Slhdsa128s || keys.slh1_template().as_ref() != Some(&account.template))
+    {
+        return Err(SignError::Mismatch);
+    }
+    let mut tx = unsigned_transaction(&plan.coins, &plan.outputs, plan.lock_time);
     sign_inputs(&mut tx, account, &plan.coins, |path, message| match path {
         Path::Schnorr => keys.sign_schnorr(kind, message).map(|s| s.to_vec()),
         Path::Mldsa44 => keys.sign_mldsa44(kind, message).map(|s| s.to_vec()),
-        // No fixed template has an SLH-DSA leaf.
+        Path::Slhdsa128s if kind == Kind::Slh1 => keys.sign_slh1(message).map(|s| s.to_vec()),
         Path::Slhdsa128s => Err(KeyError::Slhdsa128s),
     })
     .map_err(SignError::Key)?;

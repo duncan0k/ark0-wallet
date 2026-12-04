@@ -1,14 +1,15 @@
 //! P2MR (BIP-360) as the Ark-0 test signet runs it, the parts this wallet needs: tagged hashes, the
-//! three output templates, their leaves and control blocks, addresses, and the destinations it pays.
+//! output templates, their leaves and control blocks, addresses, and the destinations it pays.
 //!
 //! A port of p2mr-ts, the library the Ark-0 web wallet vendors. `tests/vectors/p2mr.json` was made by that
 //! code (tools/vectors), and the tests here and in `tx.rs` check every byte against it.
 //!
-//! The three templates are trees of two leaves at depth one:
+//! The fixed templates are trees of two leaves at depth one:
 //! - Schnorr: `<x-only key> OP_CHECKSIG` beside `OP_RETURN`, both leaf version 0xc0;
 //! - ML-DSA-44 (M1): the S1 template of OP_CHECKMLDSA44 beside `OP_RETURN`, both 0xc0;
 //! - mixed (M3, "S3"): the Schnorr leaf beside the S1 leaf, both 0xe0. Once the network's drill tripwire is
 //!   pulled, elliptic-curve checks in 0xe0 leaves fail, and only the ML-DSA-44 leaf can spend.
+//! - SLH1 (M4-S, web backup codes): the SLH1 leaf beside OP_RETURN, both 0xc0.
 //!
 //! And the pq2 template (M4), one output per pair of fresh keys: the S1 leaf beside the SLH1 leaf
 //! (`<SLH-DSA-SHA2-128s key> OP_CHECKSLHDSA128S`), both leaf version 0xe2. Once any of the network's lattice
@@ -185,6 +186,7 @@ pub enum Kind {
     Schnorr,
     Mldsa44,
     Mixed,
+    Slh1,
     /// The pq2 template: one output per index, never the same keys twice.
     Pq2,
 }
@@ -198,8 +200,8 @@ pub enum Path {
     Slhdsa128s,
 }
 
-/// One of the three outputs a key pair makes.
-#[derive(Clone, Debug)]
+/// The public tree of a version 1 output.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Template {
     pub kind: Kind,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -211,7 +213,7 @@ pub struct Template {
     /// The S1 leaf: the spending leaf of the ML-DSA-44 template, the 0xe0 S1 leaf of the mixed one and the
     /// 0xe2 S1 leaf of pq2.
     pub mldsa44_leaf: Option<Leaf>,
-    /// The 0xe2 SLH1 leaf of pq2.
+    /// The spending leaf of SLH1, or the 0xe2 SLH1 leaf of pq2.
     pub slhdsa128s_leaf: Option<Leaf>,
 }
 
@@ -234,6 +236,11 @@ impl Template {
         let (root, schnorr, mldsa44) =
             pair(schnorr_leaf_script(xonly), mldsa44_leaf_script(public_key), TRIPWIRED_LEAF_VERSION);
         Template::new(Kind::Mixed, root, Some(schnorr), Some(mldsa44))
+    }
+
+    pub fn slh1(public_key: &[u8; SLHDSA128S_PUBLIC_KEY_LEN]) -> Self {
+        let (root, leaf, _) = pair(slhdsa128s_leaf_script(public_key), FAIL_LEAF.to_vec(), LEAF_VERSION);
+        Template { slhdsa128s_leaf: Some(leaf), ..Template::new(Kind::Slh1, root, None, None) }
     }
 
     /// pq2: the S1 leaf beside the SLH1 leaf, both 0xe2, at depth one; control blocks `e3 <sibling hash>`.
@@ -372,6 +379,8 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::Value;
 
+    pub(crate) const WEB_SLH: &str = include_str!("../tests/vectors/web-wallet-slh-vectors.json");
+
     pub(crate) fn vectors() -> Value {
         serde_json::from_str(include_str!("../tests/vectors/p2mr.json")).expect("vectors parse")
     }
@@ -389,6 +398,28 @@ pub(crate) mod tests {
         assert_eq!(sha(&leaf.script), v["leaf_script_sha256"].as_str().unwrap());
         assert_eq!(hex::encode(leaf.hash), v["leaf_hash"].as_str().unwrap());
         assert_eq!(hex::encode(&leaf.control_block), v["control_block"].as_str().unwrap());
+    }
+
+    #[test]
+    fn slh1_trees_match_the_web_wallet() {
+        let web: Value = serde_json::from_str(WEB_SLH).unwrap();
+        for wallet in web["wallets"].as_array().unwrap() {
+            let public_key = h(&wallet["public_key"]).try_into().unwrap();
+            let tree = Template::slh1(&public_key);
+            let leaf = tree.leaf(Path::Slhdsa128s).unwrap();
+            assert_eq!(serde_json::to_value(tree.kind).unwrap(), "slh1");
+            assert!(tree.leaf(Path::Schnorr).is_none());
+            assert!(tree.leaf(Path::Mldsa44).is_none());
+            assert_eq!(leaf.version, 0xc0);
+            assert_eq!(leaf.script, h(&wallet["leaf_script"]));
+            assert_eq!(leaf.hash.as_slice(), h(&wallet["leaf_hash"]));
+            assert_eq!(leaf_hash(&FAIL_LEAF, leaf.version).as_slice(), h(&wallet["fail_leaf_hash"]));
+            assert_eq!(tree.root.as_slice(), h(&wallet["merkle_root"]));
+            assert_eq!(tree.script_pubkey, h(&wallet["script_pubkey"]));
+            assert_eq!(leaf.control_block, h(&wallet["control_block"]));
+            assert_eq!(leaf.control_block.len(), 33);
+            assert_eq!(tree.address, wallet["address"].as_str().unwrap());
+        }
     }
 
     #[test]

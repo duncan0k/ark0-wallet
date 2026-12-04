@@ -21,8 +21,8 @@
 //! keys are derived as the web wallet derives them (keys.ts): the BIP-340 key is HMAC-SHA256 keyed with
 //! `ark0-wallet v1 schnorr` over the seed and a counter byte, for the first counter from 0 that gives a
 //! valid key; the ML-DSA-44 key is KeyGen on HMAC-SHA256 keyed with `ark0-wallet v1 mldsa44` over the seed.
-//! As in the web wallet, its three templates share these two keys. It has no pq2: its derivation has no
-//! index, and every pq2 output needs keys of its own.
+//! The mixed address shares both keys with the Schnorr and ML-DSA-44 addresses. The web's SLH1 address
+//! has its own SLH-DSA-SHA2-128s key. A backup code has no pq2: its version 1 derivation has no index.
 use crate::p2mr::{Kind, Template, MLDSA44_CONTEXT, SLHDSA128S_CONTEXT};
 use crate::{mldsa, slhdsa};
 use hmac::{Hmac, KeyInit, Mac};
@@ -38,6 +38,9 @@ const LABEL_WALLET: &[u8] = b"ark0-wallet";
 const LABEL_VERSION: &[u8] = b"v1";
 const LEGACY_SCHNORR_LABEL: &[u8] = b"ark0-wallet v1 schnorr";
 const LEGACY_MLDSA44_LABEL: &[u8] = b"ark0-wallet v1 mldsa44";
+const LEGACY_SLHDSA128S_LABEL: &[u8] = b"ark0-wallet v1 slhdsa128s";
+const LEGACY_SLH_COUNTERS: [u8; 2] = [0, 1];
+const RESCUE_KEY: &str = "907f297a12351f4a15126bd44dfc810baae2d7485871415bf5066419de480dd0";
 const BACKUP_PREFIX: &str = "ark0w1-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -209,6 +212,7 @@ fn template_label(kind: Kind) -> &'static [u8] {
         Kind::Mldsa44 => b"c0-mldsa44",
         Kind::Mixed => b"e0-hybrid",
         Kind::Pq2 => b"e2-pq2",
+        Kind::Slh1 => b"", // No label in the 24-word derivation.
     }
 }
 
@@ -354,6 +358,48 @@ fn legacy_material(seed: &[u8; 32]) -> Result<(Keypair, Zeroizing<[u8; 32]>), Ke
     Ok((schnorr, hmac(LEGACY_MLDSA44_LABEL, &[seed])))
 }
 
+/// SHA-256 writes straight into the caller's buffer. Its core and block buffer wipe on drop.
+fn sha256_into(parts: &[&[u8]], out: &mut [u8; 32]) {
+    use sha2::block_api::Sha256VarCore;
+    use sha2::digest::block_api::{Buffer, UpdateCore, VariableOutputCore};
+    let mut core = Sha256VarCore::new(32).expect("SHA-256 has a 32-byte output");
+    let mut buffer = Buffer::<Sha256VarCore>::default();
+    for part in parts {
+        buffer.digest_blocks(part, |blocks| core.update_blocks(blocks));
+    }
+    let out: &mut sha2::digest::Output<Sha256VarCore> = (&mut out[..]).try_into().expect("32 bytes");
+    core.finalize_variable_core(&mut buffer, out);
+}
+
+/// HMAC-SHA256 for the web's SLH1 derivation, with its fixed label as the HMAC key.
+fn legacy_slh_hmac(seed: &[u8; 32], counter: u8, out: &mut [u8; 32]) {
+    let mut pad = Zeroizing::new([0x36u8; 64]);
+    for (byte, key) in pad.iter_mut().zip(LEGACY_SLHDSA128S_LABEL) {
+        *byte ^= *key;
+    }
+    let mut inner = Zeroizing::new([0u8; 32]);
+    sha256_into(&[&pad[..], seed, &[counter]], &mut inner);
+    for byte in pad.iter_mut() {
+        *byte ^= 0x36 ^ 0x5c;
+    }
+    sha256_into(&[&pad[..], &inner[..]], out);
+}
+
+/// SK.seed, SK.prf and PK.seed of a web wallet's SLH1 key.
+fn legacy_slh_seed(seed: &[u8; 32]) -> Zeroizing<[u8; slhdsa::SEED_LEN]> {
+    let mut out = Zeroizing::new([0u8; slhdsa::SEED_LEN]);
+    let mut block = Zeroizing::new([0u8; 32]);
+    for (counter, chunk) in LEGACY_SLH_COUNTERS.into_iter().zip(out.chunks_mut(32)) {
+        legacy_slh_hmac(seed, counter, &mut block);
+        chunk.copy_from_slice(&block[..chunk.len()]);
+    }
+    out
+}
+
+fn is_rescue_key(xonly: &[u8; 32]) -> bool {
+    hex::encode(xonly) == RESCUE_KEY
+}
+
 /// A BIP-340 key pair; the secret is erased when it is dropped.
 struct SchnorrKey {
     pair: Keypair,
@@ -373,13 +419,14 @@ impl Drop for SchnorrKey {
     }
 }
 
-/// The keys of the three templates: a BIP-340 key for each Schnorr leaf and an ML-DSA-44 key pair (which
-/// wipes itself) for each ML-DSA-44 leaf.
+/// The keys of the fixed templates, wiped when dropped.
 pub struct Keys {
     schnorr: SchnorrKey,
     mldsa44: mldsa::KeyPair,
     mixed_schnorr: SchnorrKey,
     mixed_mldsa44: mldsa::KeyPair,
+    /// The web wallet's fixed SLH1 key, present only for a backup code.
+    slh1: Option<slhdsa::KeyPair>,
     /// The BIP-39 seed of a 24-word wallet, from which pq2 keys are derived when they are needed; None for
     /// a backup code's wallet. Wiped when dropped.
     pq2_seed: Option<Zeroizing<[u8; 64]>>,
@@ -459,6 +506,7 @@ impl Keys {
                     mldsa44: keypair(&bip39_mldsa44_seed(&seed, &network, Kind::Mldsa44))?,
                     mixed_schnorr: SchnorrKey::new(bip39_schnorr(&seed, &network, Kind::Mixed)?),
                     mixed_mldsa44: keypair(&bip39_mldsa44_seed(&seed, &network, Kind::Mixed))?,
+                    slh1: None,
                     pq2_seed: Some(seed),
                 })
             }
@@ -469,6 +517,7 @@ impl Keys {
                     mldsa44: keypair(&mldsa_seed)?,
                     mixed_schnorr: SchnorrKey::new(schnorr),
                     mixed_mldsa44: keypair(&mldsa_seed)?,
+                    slh1: Some(slhdsa::keypair_from_seed(&legacy_slh_seed(&seed.0)).map_err(|_| KeyError::Slhdsa128s)?),
                     pq2_seed: None,
                 })
             }
@@ -520,15 +569,30 @@ impl Keys {
         &self.mldsa44_key(kind).public
     }
 
-    /// A template of the three with one output, made from its own keys. pq2 outputs come from `pq2`, never
-    /// from here: asked for one, this answers with the tree of all-zero keys, which no key signs for.
+    /// One of the three templates shared by both wallet types. Use the separate accessors for pq2
+    /// and SLH1. For those kinds this answers with a tree of all-zero keys, which no key signs for.
     pub fn template(&self, kind: Kind) -> Template {
         match kind {
             Kind::Schnorr => Template::schnorr(&self.schnorr.xonly.to_byte_array()),
             Kind::Mldsa44 => Template::mldsa44(&self.mldsa44.public),
             Kind::Mixed => Template::mixed(&self.mixed_schnorr.xonly.to_byte_array(), &self.mixed_mldsa44.public),
-            Kind::Pq2 => Template::pq2(&[0u8; mldsa::PUBLIC_KEY_LEN], &[0u8; slhdsa::PUBLIC_KEY_LEN]),
+            Kind::Slh1 | Kind::Pq2 => Template::pq2(&[0u8; mldsa::PUBLIC_KEY_LEN], &[0u8; slhdsa::PUBLIC_KEY_LEN]),
         }
+    }
+
+    pub(crate) fn has_rescue_key(&self) -> bool {
+        is_rescue_key(&self.schnorr.xonly.to_byte_array())
+    }
+
+    pub(crate) fn slh1_template(&self) -> Option<Template> {
+        self.slh1.as_ref().map(|key| Template::slh1(&key.public))
+    }
+
+    /// A hedged signature of the web wallet's SLH1 key, verified before it is returned.
+    pub(crate) fn sign_slh1(&self, message: &[u8; 32]) -> Result<Box<[u8; slhdsa::SIGNATURE_LEN]>, KeyError> {
+        let key = self.slh1.as_ref().ok_or(KeyError::Slhdsa128s)?;
+        let signature = slhdsa::sign(message, SLHDSA128S_CONTEXT, &key.secret).map_err(|_| KeyError::Slhdsa128s)?;
+        checked_slh(key, message, signature)
     }
 
     /// BIP-340 with the key of a template's Schnorr leaf, over a 32-byte signature message, with fresh
@@ -540,6 +604,9 @@ impl Keys {
     }
 
     pub(crate) fn sign_schnorr_with(&self, kind: Kind, message: &[u8; 32], aux: &[u8; 32]) -> Result<[u8; 64], KeyError> {
+        if kind == Kind::Slh1 {
+            return Err(KeyError::Schnorr);
+        }
         let key = self.schnorr_key(kind);
         let signature = schnorr::sign_with_aux_rand(message, &key.pair, aux);
         schnorr::verify(&signature, message, &key.xonly).map_err(|_| KeyError::Schnorr)?;
@@ -549,6 +616,9 @@ impl Keys {
     /// ML-DSA-44 (hedged) with the key of a template's ML-DSA-44 leaf, over a 32-byte signature message with
     /// OP_CHECKMLDSA44's context string, checked before it is returned.
     pub fn sign_mldsa44(&self, kind: Kind, message: &[u8; 32]) -> Result<[u8; mldsa::SIGNATURE_LEN], KeyError> {
+        if kind == Kind::Slh1 {
+            return Err(KeyError::Mldsa44);
+        }
         let key = self.mldsa44_key(kind);
         let signature = mldsa::sign(message, MLDSA44_CONTEXT, &key.secret).map_err(|_| KeyError::Mldsa44)?;
         checked(key, message, signature)
@@ -584,7 +654,7 @@ fn checked(key: &mldsa::KeyPair, message: &[u8; 32], signature: [u8; mldsa::SIGN
 mod tests {
     use super::*;
     use sha2::Sha512;
-    use crate::p2mr::tests::{h, vectors};
+    use crate::p2mr::tests::{h, vectors, WEB_SLH};
 
     fn bip39(entropy: [u8; 32]) -> Secret {
         Secret::Bip39 { entropy: SecretBytes(Zeroizing::new(entropy)) }
@@ -669,6 +739,66 @@ mod tests {
             // As in the web wallet, every template of a backup code's wallet uses the same two keys.
             assert_eq!(keys.mixed_schnorr.xonly, keys.schnorr.xonly);
             assert_eq!(keys.mixed_mldsa44.public, keys.mldsa44.public);
+        }
+    }
+
+    #[test]
+    fn web_slh_vector_pin_keys_and_signatures() {
+        assert_eq!(hex::encode(Sha256::digest(WEB_SLH.as_bytes())), "b621a10371e84d7a2e83e4a2216957fae34a4576007619e6743b49b026481f5e");
+        let web: serde_json::Value = serde_json::from_str(WEB_SLH).unwrap();
+        assert_eq!(web["hmac_key"].as_str().unwrap().as_bytes(), LEGACY_SLHDSA128S_LABEL);
+        assert_eq!(web["counters"], serde_json::json!(LEGACY_SLH_COUNTERS.map(|counter| hex::encode([counter]))));
+        assert_eq!(web["context"].as_str().unwrap().as_bytes(), SLHDSA128S_CONTEXT);
+        let wallets = web["wallets"].as_array().unwrap();
+        assert_eq!(wallets.len(), 2);
+        for wallet in wallets {
+            let seed = Zeroizing::new(h(&wallet["seed"]).try_into().unwrap());
+            let mut block = Zeroizing::new([0u8; 32]);
+            for (counter, field) in LEGACY_SLH_COUNTERS.into_iter().zip(["hmac_00", "hmac_01"]) {
+                legacy_slh_hmac(&seed, counter, &mut block);
+                assert_eq!(&block[..], h(&wallet[field]));
+            }
+            let seed48 = legacy_slh_seed(&seed);
+            assert_eq!(&seed48[..], h(&wallet["seed48"]));
+            assert_eq!(&seed48[..16], h(&wallet["sk_seed"]));
+            assert_eq!(&seed48[16..32], h(&wallet["sk_prf"]));
+            assert_eq!(&seed48[32..], h(&wallet["pk_seed"]));
+
+            let keys = Keys::from_secret(&Secret::Legacy { seed: SecretBytes(seed) }).unwrap();
+            let key = keys.slh1.as_ref().unwrap();
+            assert_eq!(&key.public[16..], h(&wallet["pk_root"]));
+            assert_eq!(key.public.as_slice(), h(&wallet["public_key"]));
+            let encoded_secret = h(&wallet["secret_key"]);
+            assert_eq!(&encoded_secret[..48], &seed48[..]);
+            assert_eq!(&encoded_secret[48..], &key.public[16..]);
+
+            let vector = &wallet["signature"];
+            let message: [u8; 32] = h(&vector["message"]).try_into().unwrap();
+            let randomness = h(&vector["opt_rand"]).try_into().unwrap();
+            let signature = slhdsa::sign_with_randomness(&message, SLHDSA128S_CONTEXT, &key.secret, &randomness).unwrap();
+            assert_eq!(&signature[..], h(&vector["signature"]));
+            assert_eq!(hex::encode(Sha256::digest(&signature[..])), vector["signature_sha256"].as_str().unwrap());
+            assert!(slhdsa::verify(&signature, &message, SLHDSA128S_CONTEXT, &key.public));
+            let hedged = &wallet["hedged"];
+            assert_eq!(message.as_slice(), h(&hedged["message"]));
+            for field in ["by_python", "by_wallet"] {
+                let signature = h(&hedged[field]).try_into().unwrap();
+                assert!(slhdsa::verify(&signature, &message, SLHDSA128S_CONTEXT, &key.public));
+            }
+        }
+    }
+
+    #[test]
+    fn the_rescue_key_matches_the_drill_and_neither_vector_seed() {
+        let r = hex::decode("907f297a12351f4a15126bd44dfc810baae2d7485871415bf5066419de480dd0").unwrap().try_into().unwrap();
+        assert!(is_rescue_key(&r));
+        let web: serde_json::Value = serde_json::from_str(WEB_SLH).unwrap();
+        for wallet in web["wallets"].as_array().unwrap() {
+            let seed = Zeroizing::new(h(&wallet["seed"]).try_into().unwrap());
+            let (mut key, _) = legacy_material(&seed).unwrap();
+            let (xonly, _) = key.x_only_public_key();
+            key.non_secure_erase();
+            assert!(!is_rescue_key(&xonly.to_byte_array()));
         }
     }
 

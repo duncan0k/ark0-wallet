@@ -129,13 +129,13 @@ struct Bound {
 struct V2Bound {
     wallet: String,
     generation: u64,
-    legacy: bool,
+    rescue_seed: bool,
 }
 
 /// The fixed templates and both book identities, taken together while the session is open.
 #[derive(Clone)]
 struct Snapshot {
-    templates: (Template, Template, Template),
+    templates: Vec<Template>,
     bound: Option<Bound>,
     v2: V2Bound,
     generation: u64,
@@ -144,10 +144,12 @@ struct Snapshot {
 /// The unlocked wallet.
 struct Session {
     legacy: bool,
+    rescue_seed: bool,
     keys: Keys,
     schnorr: Template,
     mldsa44: Template,
     mixed: Template,
+    slh1: Option<Template>,
     /// The pq2 receiving address at index 0, which names the wallet's pq2 book; None without pq2.
     pq2_wallet: Option<String>,
     /// pq2 templates derived so far, by chain and index (public data only).
@@ -166,6 +168,8 @@ struct Session {
 impl Session {
     fn new(secret: &Secret) -> Res<Session> {
         let keys = Keys::from_secret(secret)?;
+        let legacy = secret.is_legacy();
+        let rescue_seed = legacy && keys.has_rescue_key();
         let mut pq2 = HashMap::new();
         let pq2_wallet = if keys.has_pq2() {
             let first = keys.pq2(RECEIVE_CHAIN, 0)?.template();
@@ -182,10 +186,12 @@ impl Session {
         let v2_wallet = tree.address.clone();
         let v2 = HashMap::from([((first.name(), RECEIVE_CHAIN, 0), tree)]);
         Ok(Session {
-            legacy: secret.is_legacy(),
+            legacy,
+            rescue_seed,
             schnorr: keys.template(Kind::Schnorr),
             mldsa44: keys.template(Kind::Mldsa44),
             mixed: keys.template(Kind::Mixed),
+            slh1: keys.slh1_template(),
             keys,
             pq2_wallet,
             pq2,
@@ -241,14 +247,13 @@ impl Session {
         Ok(t)
     }
 
-    /// The template of one of the three fixed addresses; pq2 addresses are looked up by address.
+    fn fixed_templates(&self) -> impl Iterator<Item = &Template> {
+        [&self.schnorr, &self.mldsa44, &self.mixed].into_iter().chain(self.slh1.iter())
+    }
+
+    /// The template of a fixed address; pq2 outputs are looked up by address.
     fn template(&self, kind: Kind) -> Res<Template> {
-        match kind {
-            Kind::Schnorr => Ok(self.schnorr.clone()),
-            Kind::Mldsa44 => Ok(self.mldsa44.clone()),
-            Kind::Mixed => Ok(self.mixed.clone()),
-            Kind::Pq2 => Err(Failure::new("address_not_ready")),
-        }
+        self.fixed_templates().find(|t| t.kind == kind).cloned().ok_or_else(|| Failure::new("address_not_ready"))
     }
 }
 
@@ -593,7 +598,7 @@ impl AppState {
         guard(&self.session).is_some()
     }
 
-    /// The templates of the unlocked wallet (public data only).
+    /// The fixed templates common to both kinds of wallet (public data only).
     fn templates(&self) -> Res<(Template, Template, Template)> {
         let s = guard(&self.session);
         let s = s.as_ref().ok_or_else(|| Failure::new("locked"))?;
@@ -808,7 +813,7 @@ impl AppState {
         V2Bound {
             wallet: session.v2_wallet.clone(),
             generation: self.v2_generation.load(Ordering::SeqCst),
-            legacy: session.legacy,
+            rescue_seed: session.rescue_seed,
         }
     }
 
@@ -888,7 +893,7 @@ impl AppState {
         let s = session.as_ref().ok_or_else(|| Failure::new("locked"))?;
         let generation = self.generation();
         Ok(Snapshot {
-            templates: (s.schnorr.clone(), s.mldsa44.clone(), s.mixed.clone()),
+            templates: s.fixed_templates().cloned().collect(),
             bound: s.pq2_wallet.clone().map(|wallet| Bound { wallet, generation }),
             v2: self.bind_v2(s),
             generation,
@@ -936,8 +941,7 @@ impl AppState {
     /// Both address books and the fixed templates, with their watched addresses for coin lookups.
     fn own_templates_for(&self, snapshot: &Snapshot) -> Res<OwnTemplates> {
         let (pq2, v2) = self.payment_books(snapshot)?;
-        let fixed = [&snapshot.templates.0, &snapshot.templates.1, &snapshot.templates.2];
-        let mut watched: Vec<WatchedAddress> = fixed.iter().map(|t| WatchedAddress {
+        let mut watched: Vec<WatchedAddress> = snapshot.templates.iter().map(|t| WatchedAddress {
             address: t.address.clone(), v2: None,
         }).collect();
         if let Some(book) = &pq2 {
@@ -1532,6 +1536,7 @@ fn path_now(kind: Kind, chain: &Chain) -> Option<Path> {
         Kind::Schnorr => Some(Path::Schnorr),
         Kind::Mldsa44 => Some(Path::Mldsa44),
         Kind::Mixed => chain.mixed_path(),
+        Kind::Slh1 => Some(Path::Slhdsa128s),
         Kind::Pq2 => Some(chain.pq2_path(None)),
     }
 }
@@ -1541,6 +1546,7 @@ fn shown(kind: Kind, chain: &Chain) -> bool {
         Kind::Schnorr => true,
         Kind::Mldsa44 => chain.mldsa44_allowed,
         Kind::Mixed => chain.mixed_allowed && chain.mixed_path().is_some(),
+        Kind::Slh1 => chain.c0_pq2_allowed,
         Kind::Pq2 => chain.pq2_allowed,
     }
 }
@@ -1936,13 +1942,13 @@ async fn v2_overview(
         state.check_v2_session(session.as_ref(), bound)?;
         let session = session.as_mut().expect("checked open session");
         let book = state.edit_v2_wallet_book(&bound.wallet, |b| b.clone()).ok();
-        if let (Some(book), Some(t)) = (&book, template.filter(|_| !bound.legacy)) {
+        if let (Some(book), Some(t)) = (&book, template.filter(|_| !bound.rescue_seed)) {
             match v2_current_address(session, book, t) {
                 Ok(address) => current_address = address,
                 Err(_) => complete = false,
             }
         }
-        let blocked = v2_receiving_blocked(bound.legacy, template, book.as_ref(), !session.v2_unsaved_uses.is_empty());
+        let blocked = v2_receiving_blocked(bound.rescue_seed, template, book.as_ref(), !session.v2_unsaved_uses.is_empty());
         (book, blocked)
     };
     if let Some(book) = &book {
@@ -2007,7 +2013,6 @@ async fn overview_of(state: &AppState) -> Res<Overview> {
 async fn overview_with_clock(state: &AppState, clock: impl Fn() -> Instant) -> Res<Overview> {
     let mut listed = HashMap::new();
     let snapshot = state.snapshot()?;
-    let (schnorr, mldsa44, mixed) = snapshot.templates.clone();
     let sources = state.sources.clone();
     let mut flags = Flags::default();
     let chain = current_chain(&sources, &mut flags).await;
@@ -2020,14 +2025,13 @@ async fn overview_with_clock(state: &AppState, clock: impl Fn() -> Instant) -> R
         }
     };
     let mut accounts = Vec::new();
-    let fixed = [schnorr, mldsa44, mixed];
-    let addresses = fixed.iter().map(|t| t.address.clone()).collect::<Vec<_>>();
+    let addresses = snapshot.templates.iter().map(|t| t.address.clone()).collect::<Vec<_>>();
     let replies = match fetch_coins(state, snapshot.generation, &addresses, &mut listed, || state.current(&snapshot)).await {
         Ok((_, replies)) => replies,
         Err(f) if f.code == "locked" => return Err(f),
         Err(_) => addresses.iter().map(|_| Answer { value: Err(ApiError::Malformed), flags: Flags::default() }).collect(),
     };
-    for (t, answer) in fixed.into_iter().zip(replies) {
+    for (t, answer) in snapshot.templates.iter().zip(replies) {
         let disagree = answer.flags.disagree;
         let found = flags.take(answer);
         let sum = |c: &[Coin]| c.iter().map(|c| c.sats).sum::<u64>();
@@ -2041,7 +2045,7 @@ async fn overview_with_clock(state: &AppState, clock: impl Fn() -> Instant) -> R
             shown: ready,
             path: path_now(t.kind, &chain),
             // The interface gets an address only once it may be handed out.
-            address: if ready { t.address } else { String::new() },
+            address: if ready { t.address.clone() } else { String::new() },
             spendable,
             pending,
             incoming,
@@ -2130,13 +2134,13 @@ fn v2_receiving_index(book: &V2Book, template: V2Template) -> Result<u32, &'stat
 }
 
 fn v2_receiving_blocked(
-    legacy: bool,
+    rescue_seed: bool,
     template: Option<V2Template>,
     book: Option<&V2Book>,
     unsaved_use: bool,
 ) -> Option<&'static str> {
-    if legacy {
-        return Some("legacy");
+    if rescue_seed {
+        return Some("rescue_seed");
     }
     let Some(template) = template else { return Some("waiting") };
     let Some(book) = book else { return Some("book_unavailable") };
@@ -2202,11 +2206,11 @@ async fn new_v2_address(state: &AppState, e2pq2: bool) -> Res<V2NewAddress> {
     let bound = state.v2_bound()?;
     let _book_op = state.v2_book_ops.lock().await;
     state.still_v2_open(&bound)?;
+    if bound.rescue_seed {
+        return Err(v2_address_failure("rescue_seed"));
+    }
     let chain = current_chain(&state.sources, &mut Flags::default()).await;
     state.answered_v2(&bound)?;
-    if bound.legacy {
-        return Err(v2_address_failure("legacy"));
-    }
     let chain = chain?;
     let default = v2_default_template(&chain).ok_or_else(|| v2_address_failure("waiting"))?;
     let template = if e2pq2 { V2Template::E2Pq2 } else { default };
@@ -3089,8 +3093,7 @@ fn destination_outputs(
 fn plan_destination(
     state: &AppState, snapshot: &Snapshot, own: &OwnTemplates, chain: &Chain, destination: &Destination,
 ) -> Res<(PaymentOutputs, Option<V2Template>, bool, u32)> {
-    let (a, b, c) = &snapshot.templates;
-    let fixed = [a, b, c].into_iter().find(|t| t.address == destination.address);
+    let fixed = snapshot.templates.iter().find(|t| t.address == destination.address);
     if fixed.is_some_and(|t| !shown(t.kind, chain)) {
         return Err(Failure::new("destination_not_ready"));
     }
@@ -3124,6 +3127,9 @@ fn v2_change(
     state: &AppState, snapshot: &Snapshot, book: &V2Book, chain: &Chain,
 ) -> Res<Result<(V2BookAddress, Vec<u8>), &'static str>> {
     state.with_v2_session(&snapshot.v2, |session| {
+        if session.rescue_seed {
+            return Ok(Err("rescue_seed"));
+        }
         if !session.v2_unsaved_uses.is_empty() {
             return Ok(Err("use_unsaved"));
         }
@@ -3407,8 +3413,8 @@ fn pq2_plan_view(chain: &Chain, address: &str, path: Path, usable: &[Coin], plan
 async fn plan_v2_move(state: &AppState, from: Kind, address: Option<String>) -> Res<SendPlan> {
     state.touch();
     let snapshot = state.snapshot()?;
-    if snapshot.v2.legacy {
-        return Err(Failure::new("v2_legacy"));
+    if snapshot.v2.rescue_seed {
+        return Err(v2_address_failure("rescue_seed"));
     }
     if from == Kind::Pq2 && address.is_none() {
         return Err(Failure::new("address_not_ready"));
@@ -3537,9 +3543,6 @@ pub async fn v2_plan_send(state: State<'_, AppState>, to: String, amount: String
 
 async fn plan_v2_payment(state: &AppState, to: String, amount: String, only_slh: bool) -> Res<SendPlan> {
     let snapshot = state.snapshot()?;
-    if snapshot.v2.legacy {
-        return Err(Failure::new("v2_legacy"));
-    }
     plan_v2_payment_in(state, &snapshot, parse_destination(&to)?, parse_amount(&amount)?, only_slh, None, None).await
 }
 
@@ -3923,7 +3926,7 @@ async fn send_plan<F: Future<Output = bool>>(
     };
     // Read the state after signing, as close to broadcast as the commit permits.
     let outputs = pending.outputs();
-    if pending.v2.is_some() || pq2_mldsa || outputs.e4 || outputs.pq2 || outputs.c0 {
+    if pending.v2.is_some() || pq2_mldsa || outputs.e4 || outputs.pq2 || outputs.c0 || pending.kind == Kind::Slh1 {
         let chain = current_chain(&state.sources, &mut Flags::default()).await;
         state.current(&snapshot)?;
         if let Some(next) = hybrid_fallback(&pending, chain.as_ref().ok()) {
@@ -4211,12 +4214,8 @@ async fn recheck_payment(state: &AppState, snapshot: &Snapshot, pending: &mut Pe
                     .ok_or_else(|| Failure::new("address_not_ready"))?
             }
             None => {
-                let template = match pending.kind {
-                    Kind::Schnorr => snapshot.templates.0.clone(),
-                    Kind::Mldsa44 => snapshot.templates.1.clone(),
-                    Kind::Mixed => snapshot.templates.2.clone(),
-                    Kind::Pq2 => return Err(Failure::new("address_not_ready")),
-                };
+                let template = snapshot.templates.iter().find(|t| t.kind == pending.kind).cloned()
+                    .ok_or_else(|| Failure::new("address_not_ready"))?;
                 let account = account_for(template, &chain, None).map_err(|f| {
                     if pending.move_to.is_some() { Failure::new("chain_changed") } else { f }
                 })?;
@@ -4349,6 +4348,9 @@ fn check_payment_outputs(
 }
 
 fn check_v2_change_index(session: &mut Session, book: &V2Book, change: &V2BookAddress) -> Res<()> {
+    if session.rescue_seed {
+        return Err(v2_address_failure("rescue_seed"));
+    }
     if book.scan_needed {
         return Err(Failure::new("v2_scan_needed"));
     }
@@ -5243,7 +5245,7 @@ pub fn open_page(app: AppHandle, state: State<'_, AppState>, page: String, value
     use tauri_plugin_opener::OpenerExt;
     let value = value.unwrap_or_default();
     let recorded = || store::load::<Vec<Sent>>(&state.sent_path()).iter().any(|s| s.txid == value);
-    let own = || state.templates().is_ok_and(|(a, b, c)| [a, b, c].iter().any(|t| t.address == value))
+    let own = || state.snapshot().is_ok_and(|s| s.templates.iter().any(|t| t.address == value))
         || own_pq2(state.book().ok().as_ref(), &value);
     let url = page_url(&page, &value, recorded, own).ok_or_else(|| Failure::new("invalid_page"))?;
     app.opener().open_url(url, None::<&str>).map_err(|_| Failure::new("io"))
@@ -10726,6 +10728,257 @@ mod pq2_tests {
             block(plan_v2_move(&w.state, from, address.map(str::to_string)))
         }
 
+        fn backup_wallet(label: &str, chain: Value) -> Wallet {
+            let code = "ark0w1-000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f-630dcd29";
+            wallet(label, Secret::from_backup_code(code).unwrap(), false, chain)
+        }
+
+        fn last_broadcast(w: &Wallet) -> crate::tx::Transaction {
+            let broadcasts = guard(&w.net.broadcasts);
+            decode(&hex::decode(broadcasts.last().unwrap()).unwrap())
+        }
+
+        fn slh1_template(w: &Wallet) -> Template {
+            guard(&w.state.session).as_ref().unwrap().template(Kind::Slh1).unwrap()
+        }
+
+        fn check_slh1_witnesses(source: &Template, tx: &crate::tx::Transaction, coins: &[Coin]) {
+            use crate::p2mr::{SLHDSA128S_CONTEXT, SLHDSA128S_KEY_VERSION};
+            use crate::tx::{script_path_sighash, TxOut};
+
+            let leaf = source.leaf(Path::Slhdsa128s).unwrap();
+            let public_key = leaf.script[1..33].try_into().unwrap();
+            assert_eq!(leaf.control_block.len(), 33);
+            assert_eq!(tx.inputs.len(), coins.len());
+            let spent: Vec<_> = coins.iter().map(|coin| TxOut {
+                sats: coin.sats,
+                script_pubkey: source.script_pubkey.clone(),
+            }).collect();
+            let count = SLHDSA128S_SIGNATURE_CHUNKS.len();
+            for (index, (input, coin)) in tx.inputs.iter().zip(coins).enumerate() {
+                assert_eq!(input.prevout.display_txid(), coin.txid);
+                assert_eq!(input.prevout.vout, coin.vout);
+                assert_eq!(input.witness.len(), count + 2);
+                assert!(input.witness[..count].iter().map(Vec::len).eq(SLHDSA128S_SIGNATURE_CHUNKS));
+                assert_eq!(input.witness[count], leaf.script);
+                assert_eq!(input.witness[count + 1], leaf.control_block);
+                let signature = input.witness[..count].concat().try_into().unwrap();
+                let message = script_path_sighash(tx, index, &spent, &leaf.hash, SLHDSA128S_KEY_VERSION);
+                assert!(crate::slhdsa::verify(&signature, &message, SLHDSA128S_CONTEXT, &public_key));
+            }
+        }
+
+        #[test]
+        fn slh1_is_watched_in_the_fixed_batch_on_both_sides_of_its_gate() {
+            use crate::p2mr::tests::{h, WEB_SLH};
+
+            let web: Value = serde_json::from_str(WEB_SLH).unwrap();
+            let open_at = SLHDSA128S_HEIGHT + MARGIN;
+            for vector in web["wallets"].as_array().unwrap() {
+                let seed = Zeroizing::new(h(&vector["seed"]).try_into().unwrap());
+                let code = Secret::Legacy { seed: crate::keys::SecretBytes(seed) }.recovery_text();
+                let secret = Secret::from_backup_code(&code).unwrap();
+                let w = wallet("slh1-overview", secret, false, m4_state(open_at - 1, false));
+                let expected = vector["address"].as_str().unwrap();
+                let fixed = w.state.templates().unwrap().0.address;
+                guard(&w.net.utxos).extend([
+                    (expected.to_string(), vec![utxo('a', 0, 70_000, SLHDSA128S_HEIGHT)]),
+                    (fixed, vec![utxo('b', 0, 80_000, SLHDSA128S_HEIGHT)]),
+                ]);
+                let watched = w.state.own_templates().unwrap();
+                assert_eq!(watched.len(), 4);
+                assert!(watched.iter().any(|a| a.address == expected));
+                for tip in [open_at - 1, open_at] {
+                    *guard(&w.net.state) = m4_state(tip, false);
+                    guard(&w.net.requests).clear();
+                    guard(&w.net.asked).clear();
+                    let overview = block(overview_of(&w.state)).unwrap();
+                    assert_eq!(overview.accounts.len(), 4);
+                    let account = overview.accounts.iter().find(|a| a.kind == Kind::Slh1).unwrap();
+                    assert_eq!(account.shown, tip == open_at);
+                    assert_eq!(account.path, Some(Path::Slhdsa128s));
+                    assert_eq!(account.address, if account.shown { expected } else { "" });
+                    assert_eq!((account.spendable, account.coins, account.complete), (70_000, 1, true));
+                    for peer in [false, true] {
+                        assert_eq!(request_counts(&w.net, peer).2, 1);
+                    }
+                    {
+                        let asked = guard(&w.net.asked);
+                        assert_eq!(asked.len(), 8);
+                        for address in &watched {
+                            assert_eq!(asked.iter().filter(|a| *a == &address.address).count(), 2);
+                        }
+                    }
+                    let to_self = block(plan_payment(&w.state, Kind::Schnorr, expected.into(), "all".into()));
+                    if account.shown {
+                        assert!(to_self.unwrap().to_self);
+                    } else {
+                        assert_eq!(to_self.unwrap_err().code, "destination_not_ready");
+                        let from_slh1 = block(plan_payment(&w.state, Kind::Slh1, elsewhere(), "all".into()));
+                        assert_eq!(from_slh1.unwrap_err().code, "address_not_ready");
+                        assert_eq!(plan_move(&w, Kind::Slh1, None).unwrap_err().code, "address_not_ready");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_24_word_wallet_has_no_slh1_account() {
+            let w = wallet("slh1-words", words(0x37), true, m5_state(H5 + MARGIN, false, false));
+            let overview = block(overview_of(&w.state)).unwrap();
+            assert_eq!(overview.accounts.len(), 3);
+            assert!(overview.accounts.iter().all(|a| a.kind != Kind::Slh1));
+            assert!(guard(&w.state.session).as_ref().unwrap().keys.slh1_template().is_none());
+            let payment = block(plan_payment(&w.state, Kind::Slh1, elsewhere(), "all".into()));
+            assert_eq!(payment.unwrap_err().code, "address_not_ready");
+            assert_eq!(plan_move(&w, Kind::Slh1, None).unwrap_err().code, "address_not_ready");
+        }
+
+        #[test]
+        fn a_slh1_payment_signs_its_own_coins_and_returns_change_to_slh1() {
+            let w = backup_wallet("slh1-spend", m5_state(H5 + MARGIN, false, false));
+            let source = slh1_template(&w);
+            let fixed = w.state.templates().unwrap().0.address;
+            fund_v2(&w, C0Pq2, 'e', 600_000);
+            guard(&w.net.utxos).extend([
+                (source.address.clone(), vec![utxo('d', 0, 700_000, H5)]),
+                (fixed, vec![utxo('c', 0, 500_000, H5)]),
+            ]);
+            block(overview_of(&w.state)).unwrap();
+            let watched = w.state.own_templates().unwrap();
+            guard(&w.net.utxos).insert(source.address.clone(), vec![utxo('a', 0, 130_000, H5), utxo('b', 1, 120_000, H5)]);
+            guard(&w.net.asked).clear();
+            let plan = block(plan_payment(&w.state, Kind::Slh1, elsewhere(), "0.002".into())).unwrap();
+            assert_eq!((plan.from.as_str(), plan.signature, plan.inputs, plan.send), ("slh1", Path::Slhdsa128s, 2, 200_000));
+            assert_eq!(*guard(&w.net.asked), vec![source.address.clone(), source.address.clone()]);
+            assert_eq!(plan.send + plan.fee + plan.change, 250_000);
+            let coins = guard(&w.state.pending).as_ref().unwrap().plan.coins.clone();
+            assert_eq!(coins.iter().map(|coin| coin.txid.clone()).collect::<Vec<_>>(), vec!["a".repeat(64), "b".repeat(64)]);
+
+            guard(&w.net.asked).clear();
+            assert!(matches!(confirm_v2(&w, &plan).unwrap().result, BroadcastResult::Sent { .. }));
+            {
+                let asked = guard(&w.net.asked);
+                assert_eq!(asked.len(), watched.len() * 2);
+                for address in &watched {
+                    assert_eq!(asked.iter().filter(|a| *a == &address.address).count(), 2);
+                }
+            }
+            let tx = last_broadcast(&w);
+            assert_eq!(tx.lock_time, crate::chain::TRIPWIRE_HEIGHT);
+            assert_eq!(tx.outputs.len(), 2);
+            assert_eq!(tx.outputs[0].script_pubkey, parse_destination(&elsewhere()).unwrap().script_pubkey);
+            assert_eq!(tx.outputs[0].sats, plan.send);
+            assert_eq!(tx.outputs[1].script_pubkey, source.script_pubkey);
+            assert_eq!(tx.outputs[1].sats, plan.change);
+            check_slh1_witnesses(&source, &tx, &coins);
+            let record = store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap().remove(0);
+            assert_eq!((record.from.as_str(), record.signature.as_str()), ("slh1", "slhdsa128s"));
+            assert_eq!(record.outpoints, coins.iter().map(Coin::outpoint).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn a_slh1_move_spends_usable_coins_and_checks_earlier_slh1_payments() {
+            let w = backup_wallet("slh1-move", m5_state(H5 + MARGIN, false, false));
+            block(scan_v2(&w.state, false)).unwrap();
+            let source = slh1_template(&w);
+            let fixed = w.state.templates().unwrap().0.address;
+            let first_coin = utxo('a', 0, 100_000, H5);
+            guard(&w.net.utxos).extend([
+                (source.address.clone(), vec![first_coin.clone()]),
+                (fixed, vec![utxo('d', 0, 500_000, H5)]),
+            ]);
+            let first = block(plan_payment(&w.state, Kind::Slh1, elsewhere(), "all".into())).unwrap();
+            assert!(matches!(confirm_v2(&w, &first).unwrap().result, BroadcastResult::Sent { .. }));
+            let broadcasts_after_first = guard(&w.net.broadcasts).len();
+
+            // Both sites now say the first payment is unknown. A smaller retry must use its coin.
+            let other_coins = vec![utxo('b', 1, 170_000, H5), utxo('c', 2, 130_000, H5)];
+            guard(&w.net.utxos).get_mut(&source.address).unwrap().extend(other_coins.clone());
+            let retry = block(plan_payment(&w.state, Kind::Slh1, elsewhere(), "0.0005".into())).unwrap();
+            assert_eq!((retry.replaces, retry.inputs), (1, 1));
+            assert_eq!(guard(&w.state.pending).as_ref().unwrap().plan.coins[0].txid, "a".repeat(64));
+            assert_eq!(store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap()[0].status, "unknown");
+
+            let planned = plan_move(&w, Kind::Slh1, None).unwrap();
+            assert_eq!((planned.inputs, planned.replaces), (3, 1));
+            guard(&w.net.utxos).insert(source.address.clone(), other_coins);
+            let refused = block(send_plan(&w.state, &planned.id, Some("en"), |_| -> std::future::Ready<bool> {
+                panic!("an unsettled move must stop before the dialog")
+            }));
+            assert_eq!(refused.unwrap_err().code, "earlier_unsettled");
+            assert_eq!(plan_move(&w, Kind::Slh1, None).unwrap_err().code, "earlier_unsettled");
+            assert_eq!(guard(&w.net.broadcasts).len(), broadcasts_after_first);
+            assert!(book(&w).template(E4Hybrid3).chains[1].handed_out.is_empty());
+
+            edit_sent(&w.state, |sent| {
+                let earlier = &mut sent[0];
+                earlier.status = "confirmed".into();
+                earlier.confirmations = REQUIRED_BLOCKS;
+                earlier.proof_verified = true;
+            }).unwrap();
+            // An API can still list the spent coin. The proof excludes it from a move.
+            guard(&w.net.utxos).get_mut(&source.address).unwrap().push(first_coin);
+            let next = book(&w).template(E4Hybrid3).chains[1].next().unwrap();
+            let plan = plan_move(&w, Kind::Slh1, None).unwrap();
+            assert_eq!((plan.from.as_str(), plan.signature, plan.inputs, plan.change, plan.replaces), ("slh1", Path::Slhdsa128s, 2, 0, 0));
+            assert_eq!(plan.send + plan.fee, 300_000);
+            assert_eq!(plan.to, address(&w, E4Hybrid3, CHANGE_CHAIN, next));
+            assert_eq!(serde_json::to_value(&plan).unwrap()["move_to"], json!({"template": E4Hybrid3.name(), "index": next}));
+            let coins = guard(&w.state.pending).as_ref().unwrap().plan.coins.clone();
+            assert_eq!(coins.iter().map(|coin| coin.txid.clone()).collect::<Vec<_>>(), vec!["b".repeat(64), "c".repeat(64)]);
+            let sent = confirm_v2(&w, &plan).unwrap();
+            assert!(matches!(sent.result, BroadcastResult::Sent { .. }));
+            let tx = last_broadcast(&w);
+            assert_eq!(tx.lock_time, H5);
+            assert_eq!(tx.outputs.len(), 1);
+            assert_eq!(tx.outputs[0].sats, plan.send);
+            assert_eq!(tx.outputs[0].script_pubkey, parse_destination(&plan.to).unwrap().script_pubkey);
+            check_slh1_witnesses(&source, &tx, &coins);
+            assert_eq!(book(&w).find(&plan.to), Some((E4Hybrid3, CHANGE_CHAIN, next)));
+            let records = store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap();
+            let record = records.iter().find(|r| r.txid == sent.txid).unwrap();
+            assert_eq!((record.from.as_str(), record.signature.as_str()), ("slh1", "slhdsa128s"));
+            assert_eq!(record.outpoints, coins.iter().map(Coin::outpoint).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn slh1_signing_refuses_another_tree() {
+            let w = backup_wallet("slh1-mismatch", m5_state(H5 + MARGIN, false, false));
+            let account = Account::new(Template::slh1(&[7; 32]), Path::Slhdsa128s).unwrap();
+            let coin = Coin { txid: "a".repeat(64), vout: 0, sats: 100_000, height: H5 };
+            let destination = parse_destination(&elsewhere()).unwrap();
+            let plan = wallet::plan_spend(&account, &[coin], &[], &destination, Amount::All, H5).unwrap();
+            let session = guard(&w.state.session);
+            let keys = &session.as_ref().unwrap().keys;
+            assert_eq!(wallet::sign_plan(&plan, &account, keys).unwrap_err(), SignError::Mismatch);
+            assert_eq!(keys.sign_schnorr_with(Kind::Slh1, &[0; 32], &[0; 32]).unwrap_err(), KeyError::Schnorr);
+            assert_eq!(keys.sign_mldsa44(Kind::Slh1, &[0; 32]).unwrap_err(), KeyError::Mldsa44);
+
+            let pq2 = Template::pq2(&[0; crate::mldsa::PUBLIC_KEY_LEN], &[0; crate::slhdsa::PUBLIC_KEY_LEN]);
+            let other = Account::new(pq2, Path::Slhdsa128s).unwrap();
+            assert_eq!(wallet::sign_plan(&plan, &other, keys).unwrap_err(), SignError::Key(KeyError::Slhdsa128s));
+        }
+
+        #[test]
+        fn an_unreadable_record_stops_slh1_planning_and_recheck() {
+            let w = backup_wallet("slh1-unreadable-record", m5_state(H5 + MARGIN, false, false));
+            let source = slh1_template(&w).address;
+            guard(&w.net.utxos).insert(source, vec![utxo('a', 0, 100_000, H5)]);
+            let plan = || block(plan_payment(&w.state, Kind::Slh1, elsewhere(), "all".into()));
+            let payment = plan().unwrap();
+            let broken = b"invalid JSON";
+            std::fs::write(w.state.sent_path(), broken).unwrap();
+            let refused = block(send_plan(&w.state, &payment.id, Some("en"), |_| -> std::future::Ready<bool> {
+                panic!("an unreadable record must stop the payment before the dialog")
+            }));
+            assert_eq!(refused.unwrap_err().code, "io");
+            assert_eq!(plan().unwrap_err().code, "io");
+            assert!(guard(&w.state.pending).is_none());
+            assert!(guard(&w.net.broadcasts).is_empty());
+            assert_eq!(std::fs::read(w.state.sent_path()).unwrap(), broken);
+        }
+
         #[test]
         fn a_move_spends_only_the_confirmed_coins_of_one_old_address() {
             use crate::p2mr::{SLHDSA128S_CONTEXT, SLHDSA128S_KEY_VERSION};
@@ -10906,7 +11159,7 @@ mod pq2_tests {
 
             let backup = Secret::Legacy { seed: crate::keys::SecretBytes(Zeroizing::new([0x73; 32])) };
             let legacy = wallet("move-backup", backup, false, m5_state(tip, false, false));
-            assert_eq!(plan_move(&legacy, Kind::Schnorr, None).unwrap_err().code, "v2_legacy");
+            assert_eq!(plan_move(&legacy, Kind::Schnorr, None).unwrap_err().code, "v2_scan_needed");
         }
 
         #[test]
@@ -12039,12 +12292,148 @@ mod pq2_tests {
         }
 
         #[test]
+        fn a_scanned_backup_code_receives_spends_and_moves_at_v2() {
+            let w = backup_wallet("v2-backup-open", m5_state(H5 + 5, false, false));
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_scan_needed");
+            assert_eq!(view(&w).blocked, Some("scan_needed"));
+            block(set_v2_e2pq2(&w.state, true)).unwrap();
+            assert_eq!(receive(&w, true).unwrap_err().code, "v2_scan_needed");
+            assert_eq!(block(scan_v2(&w.state, false)).unwrap().found, 0);
+            assert!(!book(&w).scan_needed);
+
+            let c0 = receive(&w, false).unwrap();
+            assert_eq!((c0.template, c0.index), (C0Pq2.name(), GAP_LIMIT));
+            assert_eq!(view(&w).current_address.as_deref(), Some(c0.address.as_str()));
+            let e2 = receive(&w, true).unwrap();
+            assert_eq!((e2.template, e2.index), (E2Pq2.name(), GAP_LIMIT));
+            assert_eq!(e2.address, address(&w, E2Pq2, RECEIVE_CHAIN, e2.index));
+            *guard(&w.net.state) = m5_state(H5 + 6, false, false);
+            let e4 = receive(&w, false).unwrap();
+            assert_eq!((e4.template, e4.index), (E4Hybrid3.name(), GAP_LIMIT));
+            assert_eq!(view(&w).current_address.as_deref(), Some(e4.address.as_str()));
+
+            let fixed = w.state.templates().unwrap().0.address;
+            guard(&w.net.utxos).extend([
+                (c0.address.clone(), vec![utxo('a', 0, 130_000, H5)]),
+                (e4.address.clone(), vec![utxo('b', 1, 110_000, H5)]),
+                (fixed.clone(), vec![utxo('c', 0, 400_000, H5)]),
+            ]);
+            let change = address(&w, E4Hybrid3, CHANGE_CHAIN, GAP_LIMIT);
+            let plan = plan_v2(&w, "0.002", false).unwrap();
+            let v2 = plan.v2.as_ref().unwrap();
+            assert_eq!((plan.inputs, plan.send), (2, 200_000));
+            assert_eq!(v2.change_address.as_deref(), Some(change.as_str()));
+            assert_eq!(v2.change_template, Some(E4Hybrid3.name()));
+            assert!(v2.inputs.iter().any(|i| i.address == c0.address && i.signature == Path::Mldsa44));
+            assert!(v2.inputs.iter().any(|i| i.address == e4.address && i.signature == Path::Schnorr));
+            assert!(!book(&w).template(E4Hybrid3).chains[1].handed_out.contains(&GAP_LIMIT));
+            assert!(matches!(confirm_v2(&w, &plan).unwrap().result, BroadcastResult::Sent { .. }));
+            let tx = last_broadcast(&w);
+            assert_eq!(tx.lock_time, H5);
+            assert_eq!(tx.outputs.len(), 2);
+            assert_eq!(tx.outputs[1].sats, plan.change);
+            assert_eq!(tx.outputs[1].script_pubkey, parse_destination(&change).unwrap().script_pubkey);
+            assert_eq!(book(&w).find(&change), Some((E4Hybrid3, CHANGE_CHAIN, GAP_LIMIT)));
+
+            let next = GAP_LIMIT + 1;
+            let move_plan = plan_move(&w, Kind::Schnorr, None).unwrap();
+            assert_eq!((move_plan.from.as_str(), move_plan.signature, move_plan.inputs), ("schnorr", Path::Schnorr, 1));
+            assert_eq!(move_plan.to, address(&w, E4Hybrid3, CHANGE_CHAIN, next));
+            assert!(matches!(confirm_v2(&w, &move_plan).unwrap().result, BroadcastResult::Sent { .. }));
+            let tx = last_broadcast(&w);
+            assert_eq!(tx.inputs[0].prevout.display_txid(), "c".repeat(64));
+            assert_eq!(tx.outputs.len(), 1);
+            assert_eq!(tx.outputs[0].script_pubkey, parse_destination(&move_plan.to).unwrap().script_pubkey);
+            assert_eq!(book(&w).find(&move_plan.to), Some((E4Hybrid3, CHANGE_CHAIN, next)));
+            assert!(!w.state.pq2_path().exists());
+        }
+
+        #[test]
+        fn a_backup_code_issues_the_web_vector_addresses() {
+            let web: Value = serde_json::from_str(include_str!("../tests/vectors/web-wallet-v2-vectors.json")).unwrap();
+            for vector in web["wallets"].as_array().unwrap() {
+                let secret = Secret::from_backup_code(vector["backup_code"].as_str().unwrap()).unwrap();
+                // A real restore reserves the first gap. Use an empty ready book for the vector's indices.
+                let w = wallet("v2-backup-vectors", secret, true, m5_state(H5 + 5, false, false));
+                let outputs = vector["outputs"].as_array().unwrap();
+                let expected = |template: V2Template, chain: u32| {
+                    outputs.iter().find(|v| {
+                        v["template"] == template.name() && v["chain"].as_u64() == Some(u64::from(chain)) && v["index"] == 0
+                    }).unwrap()["address"].as_str().unwrap()
+                };
+                for output in outputs {
+                    let template = V2_TEMPLATES.into_iter().find(|t| output["template"] == t.name()).unwrap();
+                    let chain = output["chain"].as_u64().unwrap().try_into().unwrap();
+                    let index = output["index"].as_u64().unwrap().try_into().unwrap();
+                    assert_eq!(address(&w, template, chain, index), output["address"].as_str().unwrap());
+                }
+                let c0 = receive(&w, false).unwrap();
+                assert_eq!((c0.template, c0.index, c0.address.as_str()), (C0Pq2.name(), 0, expected(C0Pq2, RECEIVE_CHAIN)));
+                *guard(&w.net.state) = m5_state(H5 + 6, false, false);
+                let e4 = receive(&w, false).unwrap();
+                assert_eq!((e4.template, e4.index, e4.address.as_str()), (E4Hybrid3.name(), 0, expected(E4Hybrid3, RECEIVE_CHAIN)));
+                guard(&w.net.utxos).insert(e4.address, vec![utxo('a', 0, 250_000, H5)]);
+                let plan = plan_v2(&w, "0.001", false).unwrap();
+                let change = expected(E4Hybrid3, CHANGE_CHAIN);
+                assert_eq!(plan.v2.as_ref().unwrap().change_address.as_deref(), Some(change));
+                assert!(matches!(confirm_v2(&w, &plan).unwrap().result, BroadcastResult::Sent { .. }));
+                assert_eq!(last_broadcast(&w).outputs[1].script_pubkey, parse_destination(change).unwrap().script_pubkey);
+                assert_eq!(book(&w).find(change), Some((E4Hybrid3, CHANGE_CHAIN, 0)));
+            }
+        }
+
+        #[test]
+        fn the_rescue_seed_scans_and_spends_without_receiving_or_change() {
+            let w = backup_wallet("v2-rescue-seed", m5_state(H5 + 6, false, false));
+            // Exercise the flag with a public test seed. The drill's seed is unavailable.
+            guard(&w.state.session).as_mut().unwrap().rescue_seed = true;
+            let old_receive = issue_v2(&w, E4Hybrid3, RECEIVE_CHAIN, 0);
+            let recovered = address(&w, E4Hybrid3, CHANGE_CHAIN, 0);
+            let fixed = w.state.templates().unwrap().0.address;
+            guard(&w.net.utxos).extend([
+                (recovered.clone(), vec![utxo('a', 0, 250_000, H5)]),
+                (fixed, vec![utxo('b', 0, 300_000, H5)]),
+            ]);
+            block(set_v2_e2pq2(&w.state, true)).unwrap();
+            assert_eq!(block(scan_v2(&w.state, false)).unwrap().found, 1);
+            let before = book(&w);
+            assert!(before.e2pq2 && !before.scan_needed);
+            assert_eq!(before.find(&old_receive), Some((E4Hybrid3, RECEIVE_CHAIN, 0)));
+            assert!(before.template(E4Hybrid3).chains[0].handed_out.contains(&0));
+            assert!(!before.template(E4Hybrid3).chains[0].used.contains(&0));
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_rescue_seed");
+            assert_eq!(receive(&w, true).unwrap_err().code, "v2_rescue_seed");
+            assert_eq!(plan_move(&w, Kind::Schnorr, None).unwrap_err().code, "v2_rescue_seed");
+            let v2 = view(&w);
+            assert_eq!(v2.blocked, Some("rescue_seed"));
+            assert!(v2.current_address.is_none());
+            assert_eq!(v2.templates[E4Hybrid3.name()].spendable, 250_000);
+            assert_eq!(v2.templates[E4Hybrid3.name()].addresses[0].address, recovered);
+
+            assert_eq!(plan_v2(&w, "0.001", false).unwrap_err().code, "v2_no_change");
+            let all = plan_v2(&w, "all", false).unwrap();
+            let v2 = all.v2.as_ref().unwrap();
+            assert_eq!(v2.change_blocked, Some("rescue_seed"));
+            assert!(v2.change_address.is_none());
+            assert_eq!(all.change, 0);
+            assert_eq!(all.send + all.fee, 250_000);
+            assert!(matches!(confirm_v2(&w, &all).unwrap().result, BroadcastResult::Sent { .. }));
+            assert_eq!(last_broadcast(&w).outputs.len(), 1);
+            let after = book(&w);
+            for template in V2_TEMPLATES {
+                for chain in [RECEIVE_CHAIN as usize, CHANGE_CHAIN as usize] {
+                    assert_eq!(after.template(template).chains[chain].handed_out, before.template(template).chains[chain].handed_out);
+                }
+            }
+        }
+
+        #[test]
         fn a_backup_code_cannot_spend_v2_and_can_still_spend_fixed_coins() {
             let secret = Secret::Legacy { seed: crate::keys::SecretBytes(Zeroizing::new([0x3c; 32])) };
             let w = wallet("v2-backup-spend", secret, false, m5_state(H5 + MARGIN, false, false));
             let fixed = w.state.templates().unwrap().0.address;
             guard(&w.net.utxos).insert(fixed, vec![utxo('a', 0, 250_000, H5)]);
-            assert_eq!(plan_v2(&w, "all", false).unwrap_err().code, "v2_legacy");
+            assert_eq!(plan_v2(&w, "all", false).unwrap_err().code, "no_coins");
             let view = block(plan_payment(&w.state, Kind::Schnorr, elsewhere(), "all".into())).unwrap();
             assert!(matches!(confirm_v2(&w, &view).unwrap().result, BroadcastResult::Sent { .. }));
             assert!(!w.state.pq2_path().exists());
@@ -12548,7 +12937,7 @@ mod pq2_tests {
             assert!(w.state.snapshot().unwrap().bound.is_none());
             assert!(book(&w).scan_needed);
             assert_eq!(book(&w).wallet, address(&w, C0Pq2, 0, 0));
-            assert_eq!(receive(&w, false).unwrap_err().code, "v2_legacy");
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_scan_needed");
 
             block(set_v2_e2pq2(&w.state, true)).unwrap();
             let change = address(&w, E4Hybrid3, CHANGE_CHAIN, 0);
@@ -12575,13 +12964,13 @@ mod pq2_tests {
             guard(&w.net.utxos).insert(reserved.clone(), vec![utxo('b', 0, 23_000, tip + 1)]);
             let view = view(&w);
             assert!(!view.complete && !view.e2pq2);
-            assert_eq!(view.blocked, Some("legacy"));
+            assert_eq!(view.blocked, Some("scan_needed"));
             assert!(view.current_address.is_none());
             assert_eq!(view.templates[E4Hybrid3.name()].addresses[0].address, change);
             assert_eq!(view.templates[E2Pq2.name()].addresses[0].address, reserved);
             assert!(book(&w).template(E2Pq2).chains[0].used.contains(&0));
-            assert_eq!(receive(&w, false).unwrap_err().code, "v2_legacy");
-            assert_eq!(receive(&w, true).unwrap_err().code, "v2_legacy");
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_scan_needed");
+            assert_eq!(receive(&w, true).unwrap_err().code, "v2_e2pq2_off");
         }
 
         #[test]
@@ -12595,8 +12984,8 @@ mod pq2_tests {
 
             let overview = view(&w);
             assert!(!guard(&w.state.session).as_ref().unwrap().v2_unsaved_uses.is_empty());
-            assert_eq!(overview.blocked, Some("legacy"));
-            assert_eq!(receive(&w, false).unwrap_err().code, "v2_legacy");
+            assert_eq!(overview.blocked, Some("use_unsaved"));
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_use_unsaved");
         }
 
         #[test]
