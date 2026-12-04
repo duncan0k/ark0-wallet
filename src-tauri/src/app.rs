@@ -1699,11 +1699,7 @@ async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -
                 Err(_) => complete = false,
             }
         }
-        let blocked = if session.v2_unsaved_uses.is_empty() {
-            v2_receiving_blocked(bound.legacy, template, book.as_ref())
-        } else {
-            Some("use_unsaved")
-        };
+        let blocked = v2_receiving_blocked(bound.legacy, template, book.as_ref(), !session.v2_unsaved_uses.is_empty());
         (book, blocked)
     };
     if let Some(book) = &book {
@@ -1855,12 +1851,20 @@ fn v2_receiving_index(book: &V2Book, template: V2Template) -> Result<u32, &'stat
     book.template(template).chains[RECEIVE_CHAIN as usize].next().ok_or("gap_limit")
 }
 
-fn v2_receiving_blocked(legacy: bool, template: Option<V2Template>, book: Option<&V2Book>) -> Option<&'static str> {
+fn v2_receiving_blocked(
+    legacy: bool,
+    template: Option<V2Template>,
+    book: Option<&V2Book>,
+    unsaved_use: bool,
+) -> Option<&'static str> {
     if legacy {
         return Some("legacy");
     }
     let Some(template) = template else { return Some("waiting") };
     let Some(book) = book else { return Some("book_unavailable") };
+    if unsaved_use {
+        return Some("use_unsaved");
+    }
     v2_receiving_index(book, template).err()
 }
 
@@ -2260,17 +2264,22 @@ async fn scan_v2_chain(
             }
             for (index, (address, used)) in (at..end).zip(part.iter().zip(history.used)) {
                 let answer = v2_coins(state, bound, address).await?;
-                if used || state.edit_v2_book_of(bound, |b| b.template(template).chains[c].used.contains(&index))? {
+                if used {
                     continue;
                 }
-                let coins = answer.value?;
+                let saved_use = || state.edit_v2_book_of(bound, |b| b.template(template).chains[c].used.contains(&index));
+                let coins = match answer.value {
+                    Ok(coins) => coins,
+                    Err(_) if saved_use()? => continue,
+                    Err(error) => return Err(error.into()),
+                };
                 if anything_paid(&coins) {
                     if state.edit_v2_book_of(bound, |b| b.template_mut(template).chains[c].mark_used(index, address))? {
                         found += 1;
                     }
                 } else if !coins.incoming_complete || coins.truncated || answer.flags.disagree {
-                    // Uncertain replies cannot establish that an index is unused.
-                    complete = false;
+                    // Uncertain replies cannot establish that an index is unused. A saved use suffices.
+                    complete &= saved_use()?;
                 }
             }
             addresses.extend(part);
@@ -9023,6 +9032,21 @@ mod pq2_tests {
         }
 
         #[test]
+        fn a_backup_code_reports_legacy_even_with_an_unsaved_use() {
+            let secret = Secret::Legacy { seed: crate::keys::SecretBytes(Zeroizing::new([0x60; 32])) };
+            let tip = V2_FIRST_HEIGHT + 20;
+            let w = wallet("v2-backup-unsaved-use", secret, false, m4_state(tip, false));
+            let paid = reserve(&w, C0Pq2, RECEIVE_CHAIN, 0, None);
+            guard(&w.net.history).insert(paid, tip);
+            w.state.fail_v2_book_writes.store(1, Ordering::SeqCst);
+
+            let overview = view(&w);
+            assert!(!guard(&w.state.session).as_ref().unwrap().v2_unsaved_uses.is_empty());
+            assert_eq!(overview.blocked, Some("legacy"));
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_legacy");
+        }
+
+        #[test]
         fn the_default_switches_at_the_margin_and_each_address_stays_watched() {
             let w = wallet("v2-switch", words(0x36), true, m5_state(H5 + 5, false, false));
             let paid = receive(&w, false).unwrap();
@@ -9511,6 +9535,27 @@ mod pq2_tests {
             assert_eq!(result.found, 1);
             assert!(c.used.contains(&0) && c.used.contains(&1));
             assert!(!saved.scan_needed);
+        }
+
+        #[test]
+        fn recovery_accepts_an_empty_coin_reply_while_the_book_is_unavailable() {
+            let tip = V2_FIRST_HEIGHT + 20;
+            let w = wallet("v2-recovery-book-unavailable", words(0x61), false, m4_state(tip, false));
+            let asked = w.net.asked.clone();
+            let path = w.state.v2_book_path();
+            let moved = path.with_extension("moved");
+            *guard(&w.state.after_network_answer) = Some(Box::new(move |_| {
+                // Each lookup asks both sources. Move the book away after the first lookup and back after the second.
+                match guard(&asked).len() {
+                    2 => std::fs::rename(&path, &moved).unwrap(),
+                    4 => std::fs::rename(&moved, &path).unwrap(),
+                    _ => {}
+                }
+            }));
+
+            let result = block(scan_v2(&w.state, false)).unwrap();
+            assert_eq!(result.templates[C0Pq2.name()].scanned_height, [tip; 2]);
+            assert!(!book(&w).scan_needed);
         }
 
         #[test]
