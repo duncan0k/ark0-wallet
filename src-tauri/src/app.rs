@@ -619,9 +619,14 @@ impl AppState {
 
     /// Hold the session through the save, so a lock or reopen cannot fall between its check and the write.
     fn edit_v2_book_of<R>(&self, bound: &V2Bound, change: impl FnOnce(&mut V2Book) -> R) -> Res<R> {
+        self.edit_v2_book_with_session(bound, |_, book| change(book))
+    }
+
+    fn edit_v2_book_with_session<R>(&self, bound: &V2Bound, change: impl FnOnce(&Session, &mut V2Book) -> R) -> Res<R> {
         let session = guard(&self.session);
         self.check_v2_session(session.as_ref(), bound)?;
-        self.edit_v2_wallet_book(&bound.wallet, change)
+        let session = session.as_ref().expect("checked open session");
+        self.edit_v2_wallet_book(&bound.wallet, |book| change(session, book))
     }
 
     /// The caller holds the checked session throughout this edit.
@@ -1682,18 +1687,24 @@ async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -
     }
     let template = receiving_chain.as_ref().and_then(v2_default_template);
     let mut current_address = None;
-    let book = {
+    let (book, blocked) = {
         // Read the book and choose the address under the same lock as the unsaved uses.
         let mut session = guard(&state.session);
         state.check_v2_session(session.as_ref(), bound)?;
+        let session = session.as_mut().expect("checked open session");
         let book = state.edit_v2_wallet_book(&bound.wallet, |b| b.clone()).ok();
         if let (Some(book), Some(t)) = (&book, template.filter(|_| !bound.legacy)) {
-            match v2_current_address(session.as_mut().expect("checked open session"), book, t) {
+            match v2_current_address(session, book, t) {
                 Ok(address) => current_address = address,
                 Err(_) => complete = false,
             }
         }
-        book
+        let blocked = if session.v2_unsaved_uses.is_empty() {
+            v2_receiving_blocked(bound.legacy, template, book.as_ref())
+        } else {
+            Some("use_unsaved")
+        };
+        (book, blocked)
     };
     if let Some(book) = &book {
         for t in V2_TEMPLATES {
@@ -1715,7 +1726,7 @@ async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -
     Ok(V2View {
         template: template.map(V2Template::name),
         current_address,
-        blocked: v2_receiving_blocked(bound.legacy, template, book.as_ref()),
+        blocked,
         e4_blocked: v2_e4_blocked(receiving_chain.as_ref(), template),
         e2pq2: book.is_some_and(|b| b.e2pq2),
         templates,
@@ -1917,7 +1928,10 @@ async fn new_v2_address(state: &AppState, e2pq2: bool) -> Res<V2NewAddress> {
     let chain = chain?;
     let default = v2_default_template(&chain).ok_or_else(|| v2_address_failure("waiting"))?;
     let template = if e2pq2 { V2Template::E2Pq2 } else { default };
-    let eligible_index = |book: &V2Book| {
+    let eligible_index = |session: &Session, book: &V2Book| {
+        if !session.v2_unsaved_uses.is_empty() {
+            return Err(v2_address_failure("use_unsaved"));
+        }
         if e2pq2 {
             if let Some(reason) = v2_e2_blocked(&chain, book) {
                 return Err(v2_address_failure(reason));
@@ -1925,10 +1939,10 @@ async fn new_v2_address(state: &AppState, e2pq2: bool) -> Res<V2NewAddress> {
         }
         v2_receiving_index(book, template).map_err(v2_address_failure)
     };
-    let index = state.edit_v2_book_of(&bound, |book| eligible_index(book))??;
+    let index = state.edit_v2_book_with_session(&bound, |session, book| eligible_index(session, book))??;
     let address = state.v2_tree_of(&bound, template, RECEIVE_CHAIN, index)?.address;
-    state.edit_v2_book_of(&bound, |book| {
-        let next = eligible_index(book)?;
+    state.edit_v2_book_with_session(&bound, |session, book| {
+        let next = eligible_index(session, book)?;
         // An index equal to issued has no address in a sound book. Refuse to reissue one recorded
         // elsewhere in an edited book.
         if book.find(&address).is_some() {
@@ -2196,8 +2210,8 @@ async fn scan_v2(state: &AppState, wider: bool) -> Res<V2ScanResult> {
             complete &= chain_complete;
         }
     }
-    state.edit_v2_book_of(&bound, |b| {
-        if complete && b.scan_revision == initial.scan_revision {
+    state.edit_v2_book_with_session(&bound, |session, b| {
+        if complete && b.scan_revision == initial.scan_revision && session.v2_unsaved_uses.is_empty() {
             b.scan_needed = false;
         }
         let templates = V2_TEMPLATES.into_iter().map(|t| (t.name(), V2ScanProgress::from(b.template(t)))).collect();
@@ -2246,7 +2260,7 @@ async fn scan_v2_chain(
             }
             for (index, (address, used)) in (at..end).zip(part.iter().zip(history.used)) {
                 let answer = v2_coins(state, bound, address).await?;
-                if used {
+                if used || state.edit_v2_book_of(bound, |b| b.template(template).chains[c].used.contains(&index))? {
                     continue;
                 }
                 let coins = answer.value?;
@@ -2255,8 +2269,8 @@ async fn scan_v2_chain(
                         found += 1;
                     }
                 } else if !coins.incoming_complete || coins.truncated || answer.flags.disagree {
-                    // Uncertain replies cannot establish that an index is unused. A saved use suffices.
-                    complete &= state.edit_v2_book_of(bound, |b| b.template(template).chains[c].used.contains(&index))?;
+                    // Uncertain replies cannot establish that an index is unused.
+                    complete = false;
                 }
             }
             addresses.extend(part);
@@ -2402,8 +2416,8 @@ async fn check_v2_reserved(state: &AppState, bound: &V2Bound, tip: u32, covered:
                     covered.insert(entry.key());
                 }
             }
+            complete &= covered_tip.is_some_and(|height| height >= tip);
             if covered_tip.is_none() {
-                complete = false;
                 break 'ask;
             }
         }
@@ -9480,6 +9494,26 @@ mod pq2_tests {
         }
 
         #[test]
+        fn recovery_continues_after_a_coin_error_for_a_saved_use() {
+            let tip = V2_FIRST_HEIGHT + 20;
+            let w = wallet("v2-saved-use-coin-error", words(0x5d), false, m4_state(tip, false));
+            let paid = address(&w, C0Pq2, RECEIVE_CHAIN, 0);
+            edit(&w, |b| assert!(b.template_mut(C0Pq2).chains[0].mark_used(0, &paid)));
+            // A malformed confirmed output fails the coin lookup on both sources.
+            guard(&w.net.utxos).insert(paid.clone(), vec![json!({})]);
+            let next_paid = address(&w, C0Pq2, RECEIVE_CHAIN, 1);
+            guard(&w.net.utxos).insert(next_paid, vec![utxo('a', 0, 6_000, tip)]);
+
+            let result = block(scan_v2(&w.state, false)).unwrap();
+            let saved = book(&w);
+            let c = &saved.template(C0Pq2).chains[0];
+            assert!(guard(&w.net.asked).contains(&paid));
+            assert_eq!(result.found, 1);
+            assert!(c.used.contains(&0) && c.used.contains(&1));
+            assert!(!saved.scan_needed);
+        }
+
+        #[test]
         fn a_new_scan_requirement_survives_recovery_and_the_pq2_lock_stays_free() {
             let w = wallet("v2-revision", words(0x45), false, m4_state(V2_FIRST_HEIGHT - 1, false));
             *guard(&w.state.after_network_answer) = Some(Box::new(|state: &AppState| {
@@ -9523,6 +9557,21 @@ mod pq2_tests {
             assert!(e4_change.used.contains(&0));
             assert_eq!(e4_change.checked.get(&1), Some(&tip));
             assert_eq!(retried.templates[E4Hybrid3.name()].addresses[0].address, e4);
+        }
+
+        #[test]
+        fn a_short_reserved_history_reply_leaves_the_overview_incomplete() {
+            let tip = H5 + 20;
+            let short_tip = tip - 5;
+            let w = wallet("v2-reserved-short-history", words(0x5e), true, m5_state(tip, false, false));
+            reserve(&w, E4Hybrid3, RECEIVE_CHAIN, 0, Some(H5 + 10));
+            guard(&w.net.history_tips).extend([short_tip; 2]);
+
+            assert!(!view(&w).complete);
+            assert_eq!(book(&w).template(E4Hybrid3).chains[0].checked.get(&0), Some(&short_tip));
+
+            assert!(view(&w).complete);
+            assert_eq!(book(&w).template(E4Hybrid3).chains[0].checked.get(&0), Some(&tip));
         }
 
         #[test]
@@ -9640,6 +9689,33 @@ mod pq2_tests {
             assert!(reopened.complete);
             assert_eq!(reopened.current_address.as_deref(), Some(unused.address.as_str()));
             assert!(!book(&w).template(E4Hybrid3).chains[0].used.contains(&unused.index));
+        }
+
+        #[test]
+        fn an_unsaved_overview_use_blocks_address_requests_and_scan_completion() {
+            let tip = V2_FIRST_HEIGHT + 20;
+            let w = wallet("v2-unsaved-use-blocks", words(0x5f), true, m4_state(tip, false));
+            let index = GAP_LIMIT - 1;
+            let paid = reserve(&w, C0Pq2, RECEIVE_CHAIN, index, None);
+            let before = book(&w);
+            guard(&w.net.history).insert(paid.clone(), tip);
+            w.state.fail_v2_book_writes.store(1, Ordering::SeqCst);
+
+            assert_eq!(view(&w).blocked, Some("use_unsaved"));
+            guard(&w.net.history).remove(&paid);
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_use_unsaved");
+            assert_eq!(book(&w), before);
+
+            block(scan_v2(&w.state, false)).unwrap();
+            let scanned = book(&w);
+            assert!(scanned.scan_needed);
+            assert!(!scanned.template(C0Pq2).chains[0].used.contains(&index));
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_use_unsaved");
+
+            assert_eq!(view(&w).blocked, Some("scan_needed"));
+            assert!(book(&w).template(C0Pq2).chains[0].used.contains(&index));
+            block(scan_v2(&w.state, false)).unwrap();
+            assert_eq!(receive(&w, false).unwrap().index, index + GAP_LIMIT + 1);
         }
 
         #[test]
