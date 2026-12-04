@@ -3180,9 +3180,6 @@ async fn plan_v2_payment_in(
     if sent.iter().any(|s| s.status == "submitting") {
         return Err(Failure::new("sending"));
     }
-    let others: Vec<&str> = own.watched.iter().filter(|a| a.v2.is_none()).map(|a| a.address.as_str()).collect();
-    let pending = lookup.pending_everywhere(pending, &others, Some(&state.seen_coins), &mut flags).await?;
-    check_v2_earlier_unsettled(&sent, &all_spendable, &pending)?;
     if let Some((_, rebuild)) = &exact {
         if lineage_went_out(&rebuild.versions, &sent) {
             return Err(Failure::new("rebuild_original_went_out"));
@@ -3191,6 +3188,9 @@ async fn plan_v2_payment_in(
             return Err(Failure::new("rebuild_not_possible"));
         }
     }
+    let others: Vec<&str> = own.watched.iter().filter(|a| a.v2.is_none()).map(|a| a.address.as_str()).collect();
+    let pending = lookup.pending_everywhere(pending, &others, Some(&state.seen_coins), &mut flags).await?;
+    check_v2_earlier_unsettled(&sent, &all_spendable, &pending)?;
     let earlier = earlier_payments(&sent, V2_ACCOUNT, &coins.spendable, &pending);
     if !v2_conflicts_available(&sent, &earlier) {
         return Err(Failure::new(if exact.is_some() { "rebuild_not_possible" } else { "coins_changed" }));
@@ -10517,6 +10517,33 @@ mod pq2_tests {
             assert_eq!(lineage.versions[0].inputs, lineage.versions[1].inputs);
             assert!(v2.template(E4Hybrid3).chains[1].handed_out.contains(&1));
             assert!(w.state.book().unwrap().lineages.is_empty());
+        }
+
+        #[test]
+        fn a_v2_rebuild_stops_on_a_confirmed_version_before_other_coin_lookups() {
+            let w = wallet("v2-rebuild-confirmed", words(0x6e), true, m5_state(H5 + MARGIN, false, false));
+            fund_v2(&w, E4Hybrid3, 'a', 200_000);
+            plan_v2(&w, "0.001", false).unwrap();
+            let pending = guard(&w.state.pending).take().unwrap();
+            let signed = wallet::Signed { hex: String::new(), txid: "b".repeat(64), sizes: pending.plan.sizes };
+            let original = Sent {
+                status: "rejected".into(), doubted: true,
+                ..signed_record(&pending, &signed, 0.0, V2_ACCOUNT.into())
+            };
+            store::save(&w.state.sent_path(), &vec![original]).unwrap();
+            guard(&w.net.txs).insert(signed.txid.clone(), json!({"status": "confirmed", "confirmations": 1}));
+
+            let other = w.state.templates().unwrap().0.address;
+            assert!(guard(&w.state.seen_coins).remove(&other).is_some());
+            guard(&w.net.coin_failures).insert(other.clone());
+            guard(&w.net.asked).clear();
+
+            let snapshot = w.state.snapshot().unwrap();
+            let failure = block(rebuild_v2_refused(&w.state, &snapshot, &pending, &signed.txid, Path::Mldsa44)).unwrap_err();
+            assert_eq!(failure.code, "rebuild_original_went_out");
+            assert_eq!(store::load::<Vec<Sent>>(&w.state.sent_path())[0].status, "confirmed");
+            assert!(!guard(&w.net.asked).contains(&other));
+            assert!(guard(&w.net.broadcasts).is_empty());
         }
 
         #[test]
