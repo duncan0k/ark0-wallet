@@ -286,6 +286,7 @@ struct PendingPayment {
     change: Option<V2BookAddress>,
     move_to: Option<V2BookAddress>,
     destination_template: Option<V2Template>,
+    creates_c0: bool,
     v2_generation: u64,
 }
 
@@ -309,7 +310,7 @@ impl PendingPayment {
     }
 
     fn outputs(&self) -> PaymentOutputs {
-        let mut outputs = PaymentOutputs { pq2: self.creates_pq2, ..PaymentOutputs::default() };
+        let mut outputs = PaymentOutputs { c0: self.creates_c0, pq2: self.creates_pq2, ..PaymentOutputs::default() };
         outputs.include(self.destination_template);
         outputs.include(self.v2_address_to_issue().map(|c| c.template));
         outputs
@@ -3076,7 +3077,11 @@ fn destination_outputs(
     state: &AppState, generation: u64, session: &mut Session, pq2: Option<&Book>,
     template: Option<V2Template>, address: &str,
 ) -> Res<PaymentOutputs> {
-    let mut outputs = PaymentOutputs { pq2: own_pq2(pq2, address), ..PaymentOutputs::default() };
+    let mut outputs = PaymentOutputs {
+        c0: session.slh1.as_ref().is_some_and(|t| t.address == address),
+        pq2: own_pq2(pq2, address),
+        ..PaymentOutputs::default()
+    };
     if let Some(book) = pq2.filter(|_| !outputs.pq2) {
         state.check_pq2_session(Some(session), &book.wallet, generation)?;
         for (chain, index) in book.reserved_without_address() {
@@ -3240,7 +3245,7 @@ async fn plan_payment(state: &AppState, from: Kind, to: String, amount: String) 
         id: view.id.clone(), created: Instant::now(), kind: from, path: account.path, destination, plan, caution, caution_mined, sources: flags,
         creates_pq2: outputs.pq2, pq2: None, plan_address: view_from_address, rebuild: None,
     };
-    keep_plan(state, &snapshot, PendingPayment { send, v2: None, change: None, move_to: None, destination_template, v2_generation: snapshot.v2.generation })?;
+    keep_plan(state, &snapshot, PendingPayment { send, v2: None, change: None, move_to: None, destination_template, creates_c0: outputs.c0, v2_generation: snapshot.v2.generation })?;
     Ok(view)
 }
 
@@ -3383,7 +3388,7 @@ async fn plan_pq2_payment_in(state: &AppState, snapshot: Snapshot, address: Stri
         id: view.id.clone(), created: Instant::now(), kind: Kind::Pq2, path: account.path, destination, plan, caution, caution_mined, sources: flags,
         creates_pq2: outputs.pq2, pq2: Some(Pq2Pending { chain: chain_index, index }), plan_address: address, rebuild,
     };
-    keep_plan(state, &snapshot, PendingPayment { send, v2: None, change, move_to: None, destination_template, v2_generation: snapshot.v2.generation })?;
+    keep_plan(state, &snapshot, PendingPayment { send, v2: None, change, move_to: None, destination_template, creates_c0: outputs.c0, v2_generation: snapshot.v2.generation })?;
     Ok(view)
 }
 
@@ -3416,9 +3421,15 @@ async fn plan_v2_move(state: &AppState, from: Kind, address: Option<String>) -> 
     if snapshot.v2.rescue_seed {
         return Err(v2_address_failure("rescue_seed"));
     }
-    if from == Kind::Pq2 && address.is_none() {
-        return Err(Failure::new("address_not_ready"));
-    }
+    let fixed_template = if from == Kind::Pq2 {
+        if address.is_none() {
+            return Err(Failure::new("address_not_ready"));
+        }
+        None
+    } else {
+        Some(snapshot.templates.iter().find(|t| t.kind == from).cloned()
+            .ok_or_else(|| Failure::new("address_not_ready"))?)
+    };
     let own = state.own_templates_for(&snapshot)?;
     let pq2 = if from == Kind::Pq2 {
         let (chain, index) = address.as_deref().and_then(|a| own.pq2.as_ref()?.find(a))
@@ -3443,7 +3454,8 @@ async fn plan_v2_move(state: &AppState, from: Kind, address: Option<String>) -> 
         // The SLH-DSA leaf never needs a fallback, and can spend less than all the coins at once.
         Account::new(template, Path::Slhdsa128s).ok_or_else(|| Failure::new("address_not_ready"))?
     } else {
-        let template = state.with_v2_session(&snapshot.v2, |session| session.template(from))?;
+        state.still_v2_open(&snapshot.v2)?;
+        let template = fixed_template.ok_or_else(|| Failure::new("address_not_ready"))?;
         account_for(template, &chain, None)?
     };
     let source = &account.template.address;
@@ -3530,6 +3542,7 @@ async fn plan_v2_move(state: &AppState, from: Kind, address: Option<String>) -> 
         change: None,
         move_to: Some(move_to),
         destination_template: None,
+        creates_c0: outputs.c0,
         v2_generation: snapshot.v2.generation,
     })?;
     Ok(view)
@@ -3694,7 +3707,7 @@ async fn plan_v2_payment_in(
         plan_address: String::new(), rebuild: exact.map(|(_, rebuild)| rebuild),
     };
     let v2 = V2Pending { inputs, amount, only_slh, hybrid_floor };
-    keep_plan(state, snapshot, PendingPayment { send, v2: Some(v2), change, move_to: None, destination_template, v2_generation: snapshot.v2.generation })?;
+    keep_plan(state, snapshot, PendingPayment { send, v2: Some(v2), change, move_to: None, destination_template, creates_c0: outputs.c0, v2_generation: snapshot.v2.generation })?;
     Ok(view)
 }
 
@@ -10823,6 +10836,49 @@ mod pq2_tests {
         }
 
         #[test]
+        fn an_own_slh1_payment_is_refused_when_its_gate_closes_before_recheck() {
+            let open_at = SLHDSA128S_HEIGHT + MARGIN;
+            let w = backup_wallet("slh1-output-recheck", m4_state(open_at, false));
+            let from = w.state.templates().unwrap().0.address;
+            guard(&w.net.utxos).insert(from, vec![utxo('a', 0, 300_000, SLHDSA128S_HEIGHT)]);
+            let to = slh1_template(&w).address;
+            let plan = block(plan_payment(&w.state, Kind::Schnorr, to, "all".into())).unwrap();
+            assert!(plan.to_self);
+            assert_eq!(guard(&w.state.pending).as_ref().unwrap().plan.lock_time, crate::chain::TRIPWIRE_HEIGHT);
+
+            *guard(&w.net.state) = m4_state(open_at - 1, false);
+            let result = block(send_plan(&w.state, &plan.id, Some("en"), |_| -> std::future::Ready<bool> {
+                panic!("a closed SLH1 destination gate must stop the payment before the dialog")
+            }));
+            assert_eq!(result.unwrap_err().code, "chain_changed");
+            assert!(guard(&w.net.broadcasts).is_empty());
+            assert!(store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap().is_empty());
+        }
+
+        #[test]
+        fn an_own_slh1_payment_is_refused_when_its_gate_closes_before_broadcast() {
+            let open_at = SLHDSA128S_HEIGHT + MARGIN;
+            let w = backup_wallet("slh1-output-broadcast", m4_state(open_at, false));
+            let from = w.state.templates().unwrap().0.address;
+            guard(&w.net.utxos).insert(from, vec![utxo('a', 0, 300_000, SLHDSA128S_HEIGHT)]);
+            let to = slh1_template(&w).address;
+            let plan = block(plan_payment(&w.state, Kind::Schnorr, to, "all".into())).unwrap();
+            assert!(plan.to_self);
+
+            guard(&w.net.requests).clear();
+            let result = block(send_plan(&w.state, &plan.id, Some("en"), |_| {
+                *guard(&w.net.state) = m4_state(open_at - 1, false);
+                std::future::ready(true)
+            }));
+            assert_eq!(result.unwrap_err().code, "chain_changed");
+            for peer in [false, true] {
+                assert_eq!(request_counts(&w.net, peer).0, 2);
+            }
+            assert!(guard(&w.net.broadcasts).is_empty());
+            assert!(store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap().is_empty());
+        }
+
+        #[test]
         fn a_24_word_wallet_has_no_slh1_account() {
             let w = wallet("slh1-words", words(0x37), true, m5_state(H5 + MARGIN, false, false));
             let overview = block(overview_of(&w.state)).unwrap();
@@ -10832,6 +10888,14 @@ mod pq2_tests {
             let payment = block(plan_payment(&w.state, Kind::Slh1, elsewhere(), "all".into()));
             assert_eq!(payment.unwrap_err().code, "address_not_ready");
             assert_eq!(plan_move(&w, Kind::Slh1, None).unwrap_err().code, "address_not_ready");
+        }
+
+        #[test]
+        fn a_24_word_wallet_refuses_an_slh1_move_before_reading_the_book() {
+            let w = wallet("slh1-move-unreadable-book", words(0x37), true, m5_state(H5 + MARGIN, false, false));
+            std::fs::write(w.state.v2_book_path(), b"invalid JSON").unwrap();
+            assert_eq!(plan_move(&w, Kind::Slh1, None).unwrap_err().code, "address_not_ready");
+            assert!(guard(&w.net.requests).is_empty());
         }
 
         #[test]

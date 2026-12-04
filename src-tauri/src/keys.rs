@@ -386,14 +386,12 @@ fn legacy_slh_hmac(seed: &[u8; 32], counter: u8, out: &mut [u8; 32]) {
 }
 
 /// SK.seed, SK.prf and PK.seed of a web wallet's SLH1 key.
-fn legacy_slh_seed(seed: &[u8; 32]) -> Zeroizing<[u8; slhdsa::SEED_LEN]> {
-    let mut out = Zeroizing::new([0u8; slhdsa::SEED_LEN]);
+fn legacy_slh_seed(seed: &[u8; 32], out: &mut [u8; slhdsa::SEED_LEN]) {
     let mut block = Zeroizing::new([0u8; 32]);
     for (counter, chunk) in LEGACY_SLH_COUNTERS.into_iter().zip(out.chunks_mut(32)) {
         legacy_slh_hmac(seed, counter, &mut block);
         chunk.copy_from_slice(&block[..chunk.len()]);
     }
-    out
 }
 
 fn is_rescue_key(xonly: &[u8; 32]) -> bool {
@@ -517,7 +515,11 @@ impl Keys {
                     mldsa44: keypair(&mldsa_seed)?,
                     mixed_schnorr: SchnorrKey::new(schnorr),
                     mixed_mldsa44: keypair(&mldsa_seed)?,
-                    slh1: Some(slhdsa::keypair_from_seed(&legacy_slh_seed(&seed.0)).map_err(|_| KeyError::Slhdsa128s)?),
+                    slh1: {
+                        let mut seed48 = Zeroizing::new([0u8; slhdsa::SEED_LEN]);
+                        legacy_slh_seed(&seed.0, &mut seed48);
+                        Some(slhdsa::keypair_from_seed(&seed48).map_err(|_| KeyError::Slhdsa128s)?)
+                    },
                     pq2_seed: None,
                 })
             }
@@ -758,7 +760,8 @@ mod tests {
                 legacy_slh_hmac(&seed, counter, &mut block);
                 assert_eq!(&block[..], h(&wallet[field]));
             }
-            let seed48 = legacy_slh_seed(&seed);
+            let mut seed48 = Zeroizing::new([0u8; slhdsa::SEED_LEN]);
+            legacy_slh_seed(&seed, &mut seed48);
             assert_eq!(&seed48[..], h(&wallet["seed48"]));
             assert_eq!(&seed48[..16], h(&wallet["sk_seed"]));
             assert_eq!(&seed48[16..32], h(&wallet["sk_prf"]));
