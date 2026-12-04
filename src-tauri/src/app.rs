@@ -1538,7 +1538,9 @@ async fn v2_watched_address(
         }
     }
     let mut list = Vec::new();
+    let mut confirmed = HashSet::new();
     for (coin, spending) in coins.spendable.iter().map(|c| (c, false)).chain(coins.pending.iter().map(|c| (c, true))) {
+        confirmed.insert((coin.txid.as_str(), coin.vout));
         let status = match template {
             V2Template::C0Pq2 => Pq2Status::Protected,
             V2Template::E4Hybrid3 => chain.e4_status(Some(coin.height)).unwrap_or(Pq2Status::Pending),
@@ -1546,7 +1548,9 @@ async fn v2_watched_address(
         };
         list.push(Pq2CoinView { txid: coin.txid.clone(), vout: coin.vout, sats: coin.sats, height: Some(coin.height), status, spending });
     }
-    for i in &coins.incoming {
+    let mut incoming = 0;
+    for i in coins.incoming.iter().filter(|i| !confirmed.contains(&(i.txid.as_str(), i.vout))) {
+        incoming += i.sats;
         list.push(Pq2CoinView { txid: i.txid.clone(), vout: i.vout, sats: i.sats, height: None, status: Pq2Status::Pending, spending: false });
     }
     Ok(V2AddressView {
@@ -1555,15 +1559,23 @@ async fn v2_watched_address(
         address: address.to_string(),
         spendable: coins.spendable.iter().map(|c| c.sats).sum(),
         pending: coins.pending.iter().map(|c| c.sats).sum(),
-        incoming: coins.incoming.iter().map(|i| i.sats).sum(),
+        incoming,
         coins: list,
         complete,
     })
 }
 
-fn v2_current_address(state: &AppState, bound: &V2Bound, book: &V2Book, template: V2Template) -> Res<Option<String>> {
+fn v2_current_address(
+    state: &AppState,
+    bound: &V2Bound,
+    book: &V2Book,
+    template: V2Template,
+    looked_up: &HashMap<(&'static str, u32, u32), bool>,
+) -> Res<Option<String>> {
     let c = &book.template(template).chains[RECEIVE_CHAIN as usize];
-    let Some(&index) = c.handed_out.iter().rev().find(|i| !c.used.contains(*i)) else { return Ok(None) };
+    let Some(&index) = c.handed_out.iter().rev().find(|&&i| {
+        !c.used.contains(&i) && looked_up.get(&(template.name(), RECEIVE_CHAIN, i)) != Some(&true)
+    }) else { return Ok(None) };
     let address = state.v2_tree_of(bound, template, RECEIVE_CHAIN, index)?.address;
     if c.addresses.get(&index) != Some(&address) {
         return Err(Failure::new("v2_book_unavailable"));
@@ -1574,7 +1586,6 @@ fn v2_current_address(state: &AppState, bound: &V2Bound, book: &V2Book, template
 /// Both default templates and the optional template keep their watched addresses after a gate or
 /// option changes. Only the current receiving address follows the default gate.
 async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -> Res<V2View> {
-    let template = chain.and_then(v2_default_template);
     let read_book = || match state.edit_v2_book_of(bound, |b| b.clone()) {
         Ok(book) => Ok(Some(book)),
         Err(f) if f.code == "v2_book_unavailable" => Ok(None),
@@ -1584,9 +1595,10 @@ async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -
         Some(chain) => check_v2_reserved(state, bound, chain.tip).await?,
         None => false,
     };
-    let mut book = read_book()?;
+    // Keep empty lookups too, and remember payments even when their uses could not be saved.
+    let mut looked_up = HashMap::new();
     let mut templates: BTreeMap<_, V2TemplateView> = V2_TEMPLATES.into_iter().map(|t| (t.name(), V2TemplateView::default())).collect();
-    if let (Some(chain), Some(initial)) = (chain, &book) {
+    if let (Some(chain), Some(initial)) = (chain, read_book()?) {
         for t in V2_TEMPLATES {
             let view = templates.get_mut(t.name()).expect("the view has all three templates");
             for (c, chain_book) in initial.template(t).chains.iter().enumerate() {
@@ -1598,10 +1610,12 @@ async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -
                     match v2_watched_address(state, bound, chain, t, c as u32, index, address).await {
                         Ok(address) => {
                             complete &= address.complete;
+                            let paid = !address.coins.is_empty();
+                            looked_up.insert((t.name(), address.chain, index), paid);
                             view.spendable += address.spendable;
                             view.pending += address.pending;
                             view.incoming += address.incoming;
-                            if !address.coins.is_empty() {
+                            if paid {
                                 view.addresses.push(address);
                             }
                         }
@@ -1611,16 +1625,25 @@ async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -
                 }
             }
         }
-        // The lookups can have used up the previous current address or extended the issued range.
-        book = read_book()?;
     }
+    // The receiving gate can change during the lookups.
+    let receiving_chain = current_chain(&state.sources, &mut Flags::default()).await;
+    state.answered_v2(bound)?;
+    let receiving_chain = receiving_chain.ok();
+    complete &= receiving_chain.is_some();
+    let template = receiving_chain.as_ref().and_then(v2_default_template);
+    let book = read_book()?;
     let mut current_address = None;
     if let Some(book) = &book {
         for t in V2_TEMPLATES {
-            templates.get_mut(t.name()).expect("the view has all three templates").progress = book.template(t).into();
+            let template_book = book.template(t);
+            templates.get_mut(t.name()).expect("the view has all three templates").progress = template_book.into();
+            complete &= template_book.chains.iter().enumerate().all(|(c, chain)| {
+                chain.watched().into_iter().all(|i| looked_up.contains_key(&(t.name(), c as u32, i)))
+            });
         }
         if let Some(t) = template.filter(|_| !bound.legacy) {
-            match v2_current_address(state, bound, book, t) {
+            match v2_current_address(state, bound, book, t, &looked_up) {
                 Ok(address) => current_address = address,
                 Err(f) if f.code == "locked" => return Err(f),
                 Err(_) => complete = false,
@@ -1634,7 +1657,7 @@ async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -
         template: template.map(V2Template::name),
         current_address,
         blocked: v2_receiving_blocked(bound.legacy, template, book.as_ref()),
-        e4_blocked: v2_e4_blocked(chain, template),
+        e4_blocked: v2_e4_blocked(receiving_chain.as_ref(), template),
         e2pq2: book.is_some_and(|b| b.e2pq2),
         templates,
         complete,
@@ -2097,6 +2120,7 @@ async fn scan_v2(state: &AppState, wider: bool) -> Res<V2ScanResult> {
     let tip = chain?.tip;
     let net = crate::net::network();
     let mut found = 0;
+    let mut complete = true;
     for template in V2_TEMPLATES {
         if template == V2Template::E2Pq2 && !initial.e2pq2 {
             continue;
@@ -2108,11 +2132,13 @@ async fn scan_v2(state: &AppState, wider: bool) -> Res<V2ScanResult> {
             } else {
                 GAP_LIMIT
             };
-            found += scan_v2_chain(state, &bound, template, c, from, tip, minimum).await?;
+            let (new, chain_complete) = scan_v2_chain(state, &bound, template, c, from, tip, minimum).await?;
+            found += new;
+            complete &= chain_complete;
         }
     }
     state.edit_v2_book_of(&bound, |b| {
-        if b.scan_revision == initial.scan_revision {
+        if complete && b.scan_revision == initial.scan_revision {
             b.scan_needed = false;
         }
         let templates = V2_TEMPLATES.into_iter().map(|t| (t.name(), V2ScanProgress::from(b.template(t)))).collect();
@@ -2128,8 +2154,9 @@ async fn scan_v2_chain(
     from: Option<u32>,
     tip: u32,
     minimum: u32,
-) -> Res<usize> {
+) -> Res<(usize, bool)> {
     let mut found = 0;
+    let mut complete = true;
     let c = chain as usize;
     let batch = crate::api::MAX_HISTORY_ADDRESSES as u32;
     let mut at = 0;
@@ -2160,10 +2187,16 @@ async fn scan_v2_chain(
             }
             for (index, (address, used)) in (at..end).zip(part.iter().zip(history.used)) {
                 let coins = v2_coins(state, bound, address).await?;
-                if !used && anything_paid(&coins.value?)
-                    && state.edit_v2_book_of(bound, |b| b.template_mut(template).chains[c].mark_used(index, address))?
-                {
-                    found += 1;
+                if used {
+                    continue;
+                }
+                let coins = coins.value?;
+                if anything_paid(&coins) {
+                    if state.edit_v2_book_of(bound, |b| b.template_mut(template).chains[c].mark_used(index, address))? {
+                        found += 1;
+                    }
+                } else {
+                    complete &= coins.incoming_complete && !coins.truncated;
                 }
             }
             addresses.extend(part);
@@ -2189,7 +2222,7 @@ async fn scan_v2_chain(
     state.edit_v2_book_of(bound, |b| {
         let t = b.template_mut(template);
         let chain = &mut t.chains[c];
-        if chain.scan_done(0, at, minimum) {
+        if complete && chain.scan_done(0, at, minimum) {
             t.scanned_height[c] = tip;
         }
         chain.scanned_to(at);
@@ -2200,19 +2233,24 @@ async fn scan_v2_chain(
             }
         }
     })?;
-    Ok(found)
+    Ok((found, complete))
 }
 
-async fn v2_history_since(state: &AppState, bound: &V2Bound, addresses: &[String], start: u32, from: u32) -> Res<Option<History>> {
-    let Some(history) = v2_history(state, bound, addresses, from).await? else { return Ok(None) };
+// Either answer can show a payment. Only an answer that covers its request can move a watermark.
+async fn v2_history_since(state: &AppState, bound: &V2Bound, addresses: &[String], start: u32, from: u32) -> Res<(Vec<bool>, Option<u32>)> {
+    let Some(mut history) = v2_history(state, bound, addresses, from).await? else { return Ok((Vec::new(), None)) };
     if history.tip_height >= from {
-        return Ok(Some(history));
+        return Ok((history.used, Some(history.tip_height)));
     }
     if history.tip_height < start {
-        return Ok(None);
+        return Ok((history.used, None));
     }
     let again = start.max(history.tip_height.saturating_sub(HISTORY_OVERLAP));
-    Ok(v2_history(state, bound, addresses, again).await?.filter(|h| h.tip_height >= again))
+    let Some(retry) = v2_history(state, bound, addresses, again).await? else { return Ok((history.used, None)) };
+    for (used, retried) in history.used.iter_mut().zip(retry.used) {
+        *used |= retried;
+    }
+    Ok((history.used, (retry.tip_height >= again).then_some(retry.tip_height)))
 }
 
 struct V2Reserved {
@@ -2230,14 +2268,19 @@ async fn check_v2_reserved(state: &AppState, bound: &V2Bound, tip: u32) -> Res<b
         Err(f) => return Err(f),
     };
     let mut by_height: BTreeMap<(u32, u32), Vec<V2Reserved>> = BTreeMap::new();
+    let mut lowered = Vec::new();
     let mut complete = true;
     for template in V2_TEMPLATES {
-        let Some(start) = v2_first_height(template, crate::net::network()).filter(|h| *h <= tip) else { continue };
+        let Some(start) = v2_first_height(template, crate::net::network()) else { continue };
         for (c, chain) in book.template(template).chains.iter().enumerate() {
             for index in chain.reserved() {
-                let from = chain.checked.get(&index).map_or(start, |h| start.max(h.saturating_sub(HISTORY_OVERLAP)));
+                let previous = chain.checked.get(&index).copied();
+                let from = previous.map_or(start, |h| start.max(h.saturating_sub(HISTORY_OVERLAP)));
                 if from > tip {
-                    complete = false;
+                    if previous.is_some_and(|h| h > tip) {
+                        complete = false;
+                        lowered.push((template, c, index));
+                    }
                     continue;
                 }
                 let address = match chain.addresses.get(&index) {
@@ -2255,28 +2298,34 @@ async fn check_v2_reserved(state: &AppState, bound: &V2Bound, tip: u32) -> Res<b
     'ask: for ((start, from), list) in &by_height {
         for part in list.chunks(crate::api::MAX_HISTORY_ADDRESSES) {
             let addresses: Vec<String> = part.iter().map(|entry| entry.address.clone()).collect();
-            let Some(history) = v2_history_since(state, bound, &addresses, *start, *from).await? else {
-                complete = false;
-                break 'ask;
-            };
-            for (entry, used) in part.iter().zip(history.used) {
-                if !used {
-                    checked.push((entry, history.tip_height));
-                } else {
+            let (uses, covered_tip) = v2_history_since(state, bound, &addresses, *start, *from).await?;
+            for (entry, used) in part.iter().zip(uses) {
+                if used {
                     match state.v2_tree_of(bound, entry.template, entry.chain, entry.index) {
                         Ok(tree) if tree.address == entry.address => found.push(entry),
                         Err(f) if f.code == "locked" => return Err(f),
                         _ => complete = false,
                     }
+                } else if let Some(tip) = covered_tip {
+                    checked.push((entry, tip));
                 }
+            }
+            if covered_tip.is_none() {
+                complete = false;
+                break 'ask;
             }
         }
     }
-    if checked.is_empty() && found.is_empty() {
+    if lowered.is_empty() && checked.is_empty() && found.is_empty() {
         return Ok(complete);
     }
     // Save the uses and watermarks together. A failed write leaves these blocks to be checked again.
     match state.edit_v2_book_of(bound, |b| {
+        for (template, c, index) in lowered {
+            if let Some(height) = b.template_mut(template).chains[c].checked.get_mut(&index) {
+                *height = (*height).min(tip);
+            }
+        }
         for (entry, tip) in checked {
             let c = &mut b.template_mut(entry.template).chains[entry.chain as usize];
             if entry.index < c.issued && !c.used.contains(&entry.index) && !c.handed_out.contains(&entry.index) {
@@ -8725,6 +8774,18 @@ mod pq2_tests {
             block(overview_of(&w.state)).unwrap().v2
         }
 
+        fn after_coin_lookup(w: &Wallet, address: String, change: impl FnOnce(&AppState) + Send + 'static) {
+            let asked = w.net.asked.clone();
+            let mut change = Some(change);
+            *guard(&w.state.after_network_answer) = Some(Box::new(move |state: &AppState| {
+                if guard(&asked).contains(&address) {
+                    if let Some(change) = change.take() {
+                        change(state);
+                    }
+                }
+            }));
+        }
+
         fn reserve(w: &Wallet, template: V2Template, chain: u32, index: u32, checked: Option<u32>) -> String {
             let address = address(w, template, chain, index);
             edit(w, |book| {
@@ -8892,6 +8953,46 @@ mod pq2_tests {
         }
 
         #[test]
+        fn the_overview_rechecks_the_gate_after_a_rollback_during_lookups() {
+            let w = wallet("v2-overview-gate-rollback", words(0x4d), true, m5_state(H5 + 5, false, false));
+            let c0 = receive(&w, false).unwrap();
+            *guard(&w.net.state) = m5_state(H5 + 6, false, false);
+            let e4 = receive(&w, false).unwrap();
+            assert_eq!(e4.template, "e4-hybrid3");
+
+            let chain = w.net.state.clone();
+            after_coin_lookup(&w, e4.address, move |_| {
+                *guard(&chain) = m5_state(H5 + 5, false, false);
+            });
+            let overview = block(overview_of(&w.state)).unwrap();
+            assert_eq!(overview.chain.unwrap().tip, H5 + 6);
+            let view = overview.v2;
+            assert!(view.complete);
+            assert_eq!((view.template, view.blocked, view.e4_blocked), (Some("c0-pq2"), None, Some("waiting")));
+            assert_eq!(view.current_address.as_deref(), Some(c0.address.as_str()));
+        }
+
+        #[test]
+        fn a_failed_gate_recheck_hides_the_current_address_and_keeps_coin_statuses() {
+            let w = wallet("v2-overview-gate-unavailable", words(0x4e), true, m5_state(H5 + 6, false, false));
+            let paid = receive(&w, false).unwrap();
+            let unused = receive(&w, false).unwrap();
+            guard(&w.net.utxos).insert(paid.address, vec![utxo('a', 0, 5_000, H5)]);
+
+            let limited = w.net.limited_once.clone();
+            after_coin_lookup(&w, unused.address, move |_| {
+                guard(&limited).extend(["/api/state".to_string(), "/api/state".to_string()]);
+            });
+            let overview = block(overview_of(&w.state)).unwrap();
+            assert_eq!(overview.chain.unwrap().tip, H5 + 6);
+            assert!(guard(&w.net.limited_once).is_empty());
+            let view = overview.v2;
+            assert!(!view.complete && view.current_address.is_none());
+            assert_eq!((view.template, view.blocked, view.e4_blocked), (None, Some("waiting"), Some("waiting")));
+            assert_eq!(view.templates[E4Hybrid3.name()].addresses[0].coins[0].status, Pq2Status::Protected);
+        }
+
+        #[test]
         fn m5_fallbacks_report_why_and_still_allow_c0() {
             let w = wallet("v2-m5-fallbacks", words(0x37), true, m5_state(H5 + 6, false, false));
             *guard(&w.net.state_b) = Some(m4_state(H5 + 6, false));
@@ -9051,6 +9152,28 @@ mod pq2_tests {
         }
 
         #[test]
+        fn the_overview_is_complete_before_h5_after_recovery() {
+            let tip = H5 - 1;
+            let w = wallet("v2-overview-before-h5", words(0x55), false, m5_state(tip, false, false));
+            let scanned = block(scan_v2(&w.state, false)).unwrap();
+            assert_eq!(scanned.templates[E4Hybrid3.name()].issued, [GAP_LIMIT; 2]);
+            let before = book(&w).template(E4Hybrid3).clone();
+            guard(&w.net.history_from).clear();
+
+            assert!(view(&w).complete);
+            assert_eq!(*guard(&w.net.history_from), vec![tip - HISTORY_OVERLAP; 4]);
+            assert_eq!(book(&w).template(E4Hybrid3), &before);
+
+            *guard(&w.net.state) = m5_state(tip - 1, false, false);
+            guard(&w.net.history_from).clear();
+            assert!(!view(&w).complete);
+            assert_eq!(*guard(&w.net.history_from), vec![tip - HISTORY_OVERLAP; 4]);
+            assert!(book(&w).template(E4Hybrid3).chains.iter().all(|c| {
+                c.checked.len() == GAP_LIMIT as usize && c.checked.values().all(|h| *h == tip - 1)
+            }));
+        }
+
+        #[test]
         fn recovery_starts_use_the_networks_heights() {
             let net = crate::net::Network { v2_first_height: H5 + 1, ..crate::net::RELEASE };
             assert_eq!(v2_first_height(C0Pq2, &net), Some(H5 + 1));
@@ -9104,6 +9227,31 @@ mod pq2_tests {
         }
 
         #[test]
+        fn recovery_repeats_after_an_empty_incomplete_coin_reply() {
+            let tip = V2_FIRST_HEIGHT + 20;
+            let w = wallet("v2-recovery-incomplete-coins", words(0x4f), false, m4_state(tip, false));
+            let paid = address(&w, C0Pq2, RECEIVE_CHAIN, 0);
+            let uncertain = address(&w, C0Pq2, RECEIVE_CHAIN, 1);
+            guard(&w.net.utxos).insert(paid, vec![utxo('a', 0, 6_000, V2_FIRST_HEIGHT + 1)]);
+            // The API reader drops the malformed incoming entry and marks the list incomplete.
+            guard(&w.net.incoming).insert(uncertain.clone(), vec![json!({})]);
+
+            let result = block(scan_v2(&w.state, false)).unwrap();
+            let saved = book(&w);
+            let c = &saved.template(C0Pq2).chains[0];
+            assert_eq!(result.found, 1);
+            assert!(c.used.contains(&0) && !c.used.contains(&1));
+            assert_eq!(c.checked.get(&1), Some(&tip));
+            assert!(saved.scan_needed);
+            assert_eq!(result.templates[C0Pq2.name()].scanned_height, [0, tip]);
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_scan_needed");
+
+            guard(&w.net.incoming).insert(uncertain, vec![json!({"txid": "ab".repeat(32), "vout": 0, "sats": 2_000})]);
+            assert_eq!(block(scan_v2(&w.state, false)).unwrap().found, 1);
+            assert!(!book(&w).scan_needed);
+        }
+
+        #[test]
         fn a_new_scan_requirement_survives_recovery_and_the_pq2_lock_stays_free() {
             let w = wallet("v2-revision", words(0x45), false, m4_state(V2_FIRST_HEIGHT - 1, false));
             *guard(&w.state.after_network_answer) = Some(Box::new(|state: &AppState| {
@@ -9145,7 +9293,7 @@ mod pq2_tests {
             let e4_change = &book.template(E4Hybrid3).chains[1];
             assert!(c0.checked.values().all(|h| *h == tip));
             assert!(e4_change.used.contains(&0));
-            assert_eq!(e4_change.checked.get(&1), Some(&(tip + 10)));
+            assert_eq!(e4_change.checked.get(&1), Some(&tip));
             assert_eq!(retried.templates[E4Hybrid3.name()].addresses[0].address, e4);
         }
 
@@ -9158,6 +9306,67 @@ mod pq2_tests {
             assert!(view(&w).complete);
             assert_eq!(*guard(&w.net.history_from), vec![H5 + 4, H5 + 4, H5, H5]);
             assert!(book(&w).template(E4Hybrid3).chains[0].used.contains(&0));
+        }
+
+        #[test]
+        fn a_reserved_history_retry_keeps_the_first_answers_use() {
+            for retry_tip in [None, Some(H5 - 1), Some(H5 + 3)] {
+                let w = wallet("v2-history-retry-keeps-use", words(0x50), true, m5_state(H5 + 20, false, false));
+                let paid = reserve(&w, E4Hybrid3, RECEIVE_CHAIN, 0, Some(H5 + 10));
+                reserve(&w, E4Hybrid3, RECEIVE_CHAIN, 1, Some(H5 + 10));
+                guard(&w.net.history).insert(paid, H5 + 4);
+                // Only the higher of the first two replies sees the payment. The merged tip is too low.
+                guard(&w.net.history_tips).extend([H5 + 8, H5 + 3]);
+                if let Some(tip) = retry_tip {
+                    guard(&w.net.history_tips).extend([tip; 2]);
+                } else {
+                    *guard(&w.net.history_ok) = Some(2);
+                }
+
+                let checked = view(&w);
+                let saved = book(&w);
+                let c = &saved.template(E4Hybrid3).chains[0];
+                assert!(c.used.contains(&0), "retry tip: {retry_tip:?}");
+                let covered = retry_tip.filter(|tip| *tip >= H5);
+                assert_eq!(checked.complete, covered.is_some());
+                assert_eq!(c.checked.get(&1).copied(), Some(covered.unwrap_or(H5 + 10)));
+            }
+        }
+
+        #[test]
+        fn a_reserved_watermark_is_lowered_to_cover_replacement_blocks() {
+            let tip = H5 + 20;
+            let previous = tip + 10;
+            let w = wallet("v2-history-rollback-watermark", words(0x51), true, m5_state(tip, false, false));
+            let paid = reserve(&w, E4Hybrid3, RECEIVE_CHAIN, 0, Some(previous));
+            assert!(!view(&w).complete);
+            assert!(guard(&w.net.history_from).is_empty());
+            assert_eq!(book(&w).template(E4Hybrid3).chains[0].checked.get(&0), Some(&tip));
+
+            *guard(&w.net.state) = m5_state(previous - HISTORY_OVERLAP, false, false);
+            guard(&w.net.history).insert(paid, tip + 1);
+            assert!(view(&w).complete);
+            assert_eq!(*guard(&w.net.history_from), vec![tip - HISTORY_OVERLAP; 2]);
+            assert!(book(&w).template(E4Hybrid3).chains[0].used.contains(&0));
+        }
+
+        #[test]
+        fn a_paid_address_stops_being_current_even_if_saving_its_use_fails() {
+            let w = wallet("v2-current-paid-save-fails", words(0x52), true, m5_state(H5 + 6, false, false));
+            let unused = receive(&w, false).unwrap();
+            let paid = receive(&w, false).unwrap();
+            guard(&w.net.utxos).insert(paid.address, vec![utxo('a', 0, 7_000, H5)]);
+            w.state.fail_v2_book_writes.store(1, Ordering::SeqCst);
+
+            let missed = view(&w);
+            assert!(!missed.complete);
+            assert_eq!(missed.current_address.as_deref(), Some(unused.address.as_str()));
+            assert!(!book(&w).template(E4Hybrid3).chains[0].used.contains(&paid.index));
+
+            let retried = view(&w);
+            assert!(retried.complete);
+            assert_eq!(retried.current_address.as_deref(), Some(unused.address.as_str()));
+            assert!(book(&w).template(E4Hybrid3).chains[0].used.contains(&paid.index));
         }
 
         #[test]
@@ -9204,6 +9413,52 @@ mod pq2_tests {
             let partial = view(&w);
             assert!(!partial.complete && !partial.templates[C0Pq2.name()].addresses[0].complete);
             assert_eq!(partial.templates[C0Pq2.name()].incoming, 10_000);
+        }
+
+        #[test]
+        fn a_confirmed_outpoint_from_one_source_is_not_also_incoming() {
+            let w = wallet("v2-no-duplicate-incoming", words(0x53), true, m5_state(H5 + 6, false, false));
+            let address = receive(&w, false).unwrap().address;
+            let mut pending = utxo('a', 0, 3_000, H5);
+            pending["spent_in_mempool"] = json!(true);
+            *guard(&w.net.utxos_b) = Some(HashMap::from([(address.clone(), vec![pending])]));
+            guard(&w.net.incoming).insert(address, vec![
+                json!({"txid": "a".repeat(64), "vout": 0, "sats": 3_000}),
+                json!({"txid": "a".repeat(64), "vout": 1, "sats": 2_000}),
+            ]);
+
+            let view = view(&w);
+            let e4 = &view.templates[E4Hybrid3.name()];
+            assert_eq!((e4.pending, e4.incoming), (3_000, 2_000));
+            let address = &e4.addresses[0];
+            assert_eq!((address.pending, address.incoming), (3_000, 2_000));
+            let coins: Vec<_> = address.coins.iter().map(|c| (c.vout, c.height, c.spending)).collect();
+            assert_eq!(coins, vec![(0, Some(H5), true), (1, None, false)]);
+        }
+
+        #[test]
+        fn the_overview_is_incomplete_when_recovery_adds_a_watched_address_during_lookups() {
+            let w = wallet("v2-overview-watch-set-changes", words(0x54), true, m5_state(H5 + 6, false, false));
+            let handed_out = receive(&w, false).unwrap();
+            let recovered = address(&w, E4Hybrid3, CHANGE_CHAIN, handed_out.index);
+            guard(&w.net.utxos).insert(recovered.clone(), vec![utxo('a', 0, 6_000, H5)]);
+            let used = recovered.clone();
+            let index = handed_out.index;
+            after_coin_lookup(&w, handed_out.address, move |state| {
+                // Save the use as a recovery scan can do after the overview reads its watched indices.
+                state.edit_v2_book_of(&state.v2_bound().unwrap(), |book| {
+                    assert!(book.template_mut(E4Hybrid3).chains[CHANGE_CHAIN as usize].mark_used(index, &used));
+                }).unwrap();
+            });
+
+            let first = view(&w);
+            assert_eq!(first.templates[E4Hybrid3.name()].progress.issued, [1, 1]);
+            assert!(!guard(&w.net.asked).contains(&recovered));
+            assert!(!first.complete);
+
+            let next = view(&w);
+            assert!(next.complete);
+            assert_eq!(next.templates[E4Hybrid3.name()].spendable, 6_000);
         }
 
         #[test]
