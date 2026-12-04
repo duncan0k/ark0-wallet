@@ -205,6 +205,28 @@ impl Session {
         Ok(tree)
     }
 
+    /// A recorded use can reserve more indices before their addresses are stored.
+    fn find_v2_address(&mut self, book: &V2Book, address: &str) -> Res<Option<(V2Template, u32, u32)>> {
+        if let Some(position) = book.find(address) {
+            return Ok(Some(position));
+        }
+        for template in V2_TEMPLATES {
+            for (chain, c) in book.template(template).chains.iter().enumerate() {
+                if c.addresses.len() == c.issued as usize {
+                    continue;
+                }
+                for index in c.reserved().into_iter().filter(|i| !c.addresses.contains_key(i)) {
+                    let tree = self.v2_tree(template, chain as u32, index)
+                        .map_err(|_| Failure::new("v2_book_unavailable"))?;
+                    if tree.address == address {
+                        return Ok(Some((template, chain as u32, index)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The pq2 output at this chain and index, derived once per session.
     fn pq2_template(&mut self, chain: u32, index: u32) -> Res<Template> {
         if let Some(t) = self.pq2.get(&(chain, index)) {
@@ -674,11 +696,10 @@ impl AppState {
         self.edit_v2_book_with_session(bound, |_, book| change(book))
     }
 
-    fn edit_v2_book_with_session<R>(&self, bound: &V2Bound, change: impl FnOnce(&Session, &mut V2Book) -> R) -> Res<R> {
-        let session = guard(&self.session);
-        self.check_v2_session(session.as_ref(), bound)?;
-        let session = session.as_ref().expect("checked open session");
-        self.edit_v2_wallet_book(&bound.wallet, |book| change(session, book))
+    fn edit_v2_book_with_session<R>(&self, bound: &V2Bound, change: impl FnOnce(&mut Session, &mut V2Book) -> R) -> Res<R> {
+        self.with_v2_session(bound, |session| {
+            self.edit_v2_wallet_book(&bound.wallet, |book| change(session, book))
+        })
     }
 
     /// The caller holds the checked session throughout this edit.
@@ -743,10 +764,14 @@ impl AppState {
         self.still_v2_open(bound)
     }
 
-    fn v2_tree_of(&self, bound: &V2Bound, template: V2Template, chain: u32, index: u32) -> Res<V2Tree> {
+    fn with_v2_session<R>(&self, bound: &V2Bound, work: impl FnOnce(&mut Session) -> Res<R>) -> Res<R> {
         let mut session = guard(&self.session);
         self.check_v2_session(session.as_ref(), bound)?;
-        session.as_mut().expect("checked open session").v2_tree(template, chain, index)
+        work(session.as_mut().expect("checked open session"))
+    }
+
+    fn v2_tree_of(&self, bound: &V2Bound, template: V2Template, chain: u32, index: u32) -> Res<V2Tree> {
+        self.with_v2_session(bound, |session| session.v2_tree(template, chain, index))
     }
 
     /// Called with the session held, so the generation and wallet name come from the same session.
@@ -1592,9 +1617,9 @@ async fn pq2_overview(state: &AppState, bound: Option<&Bound>, chain: &Chain, so
             let answer = sources.coins(&address).await;
             // The two sources disagreeing on the address's coins: its view may be incomplete.
             let disagree = answer.flags.disagree;
-            let found = flags.take(answer);
             state.answered(bound)?;
-            remember(state, bound.generation, &address, &found);
+            remember(state, bound.generation, &address, &answer);
+            let found = flags.take(answer);
             let Ok(coins) = found else {
                 view.complete = false;
                 continue;
@@ -1835,9 +1860,9 @@ async fn overview_of(state: &AppState) -> Res<Overview> {
         // Coins are looked up for every address, shown or not: the seed alone makes it, and coins may be there.
         let answer = sources.coins(&t.address).await;
         let disagree = answer.flags.disagree;
-        let found = flags.take(answer);
         state.current(&snapshot)?;
-        remember(state, snapshot.generation, &t.address, &found);
+        remember(state, snapshot.generation, &t.address, &answer);
+        let found = flags.take(answer);
         let sum = |c: &[Coin]| c.iter().map(|c| c.sats).sum::<u64>();
         let (spendable, pending, incoming, n, complete) = match &found {
             Ok(c) => (sum(&c.spendable), sum(&c.pending), c.incoming.iter().map(|i| i.sats).sum(), c.spendable.len(), c.incoming_complete && !c.truncated && !disagree),
@@ -1861,10 +1886,7 @@ async fn overview_of(state: &AppState) -> Res<Overview> {
     let v2 = v2_overview(state, &snapshot.v2, Some(&chain)).await?;
     if let Some(view) = &mut pq2 {
         view.change_blocked = !view.spend_allowed || state.edit_v2_book_with_session(&snapshot.v2, |session, book| {
-            match v2_change_position(book, &chain) {
-                Ok((template, index)) => v2_change_has_unsaved_use(session, template, index),
-                Err(_) => true,
-            }
+            !session.v2_unsaved_uses.is_empty() || v2_change_position(book, &chain).is_err()
         }).unwrap_or(true);
     }
     // Nothing of a wallet that was locked or replaced meanwhile is shown.
@@ -2261,7 +2283,7 @@ async fn v2_coins(state: &AppState, bound: &V2Bound, address: &str) -> Res<Answe
     let lookup = CoinLookup { sources: &state.sources, session: None };
     let answer = lookup.fresh(address).await?;
     state.answered_v2(bound)?;
-    remember(state, generation, address, &answer.value);
+    remember(state, generation, address, &answer);
     Ok(answer)
 }
 
@@ -2567,6 +2589,8 @@ pub struct Pq2PlanView {
     change_address: Option<String>,
     /// The version 2 book cannot give a change address now.
     change_blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change_blocked_reason: Option<&'static str>,
     /// This plan replaces a payment through the ML-DSA-44 leaf that can no longer go through.
     rebuilt_from: Option<String>,
 }
@@ -2732,11 +2756,10 @@ fn payment_lock_time(chain: &Chain, outputs: PaymentOutputs, closed: &str) -> Re
     Ok(height)
 }
 
-fn destination_outputs(pq2: Option<&Book>, v2: &V2Book, address: &str) -> (PaymentOutputs, Option<V2Template>) {
-    let template = v2.find(address).map(|(t, _, _)| t);
+fn destination_outputs(pq2: Option<&Book>, template: Option<V2Template>, address: &str) -> PaymentOutputs {
     let mut outputs = PaymentOutputs { pq2: own_pq2(pq2, address), ..PaymentOutputs::default() };
     outputs.include(template);
-    (outputs, template)
+    outputs
 }
 
 fn plan_destination(
@@ -2747,14 +2770,15 @@ fn plan_destination(
     if fixed.is_some_and(|t| !shown(t.kind, chain)) {
         return Err(Failure::new("destination_not_ready"));
     }
-    if let Some((template, chain, index)) = own.v2.find(&destination.address) {
-        let tree = state.v2_tree_of(&snapshot.v2, template, chain, index)
-            .map_err(|f| if f.code == "locked" { f } else { Failure::new("v2_book_unavailable") })?;
+    let template = state.with_v2_session(&snapshot.v2, |session| {
+        let Some((template, chain, index)) = session.find_v2_address(&own.v2, &destination.address)? else { return Ok(None) };
+        let tree = session.v2_tree(template, chain, index).map_err(|_| Failure::new("v2_book_unavailable"))?;
         if tree.address != destination.address || tree.script_pubkey != destination.script_pubkey {
             return Err(Failure::new("v2_book_unavailable"));
         }
-    }
-    let (outputs, template) = destination_outputs(own.pq2.as_ref(), &own.v2, &destination.address);
+        Ok(Some(template))
+    })?;
+    let outputs = destination_outputs(own.pq2.as_ref(), template, &destination.address);
     let height = payment_lock_time(chain, outputs, "destination_not_ready")?;
     Ok((outputs, template, fixed.is_some() || template.is_some() || outputs.pq2, height))
 }
@@ -2768,29 +2792,20 @@ fn v2_change_position(book: &V2Book, chain: &Chain) -> Result<(V2Template, u32),
     Ok((template, index))
 }
 
-fn v2_change_has_unsaved_use(session: &Session, template: V2Template, index: u32) -> bool {
-    session.v2_unsaved_uses.values().any(|entry| {
-        entry.template == template && entry.chain == CHANGE_CHAIN && entry.index >= index
-    })
-}
-
 fn v2_change(
     state: &AppState, snapshot: &Snapshot, book: &V2Book, chain: &Chain,
 ) -> Res<Result<(V2BookAddress, Vec<u8>), &'static str>> {
-    let (template, index) = match v2_change_position(book, chain) {
-        Ok(position) => position,
-        Err(reason) => return Ok(Err(reason)),
-    };
-    let unsaved_use = {
-        let session = guard(&state.session);
-        state.check_v2_session(session.as_ref(), &snapshot.v2)?;
-        v2_change_has_unsaved_use(session.as_ref().expect("checked open session"), template, index)
-    };
-    if unsaved_use {
-        return Ok(Err("book_unavailable"));
-    }
-    let tree = state.v2_tree_of(&snapshot.v2, template, CHANGE_CHAIN, index)?;
-    Ok(Ok((V2BookAddress { template, chain: CHANGE_CHAIN, index, address: tree.address }, tree.script_pubkey)))
+    state.with_v2_session(&snapshot.v2, |session| {
+        if !session.v2_unsaved_uses.is_empty() {
+            return Ok(Err("use_unsaved"));
+        }
+        let (template, index) = match v2_change_position(book, chain) {
+            Ok(position) => position,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let tree = session.v2_tree(template, CHANGE_CHAIN, index)?;
+        Ok(Ok((V2BookAddress { template, chain: CHANGE_CHAIN, index, address: tree.address }, tree.script_pubkey)))
+    })
 }
 
 fn v2_input_open(template: V2Template, chain: &Chain) -> bool {
@@ -2958,7 +2973,9 @@ async fn plan_pq2_payment_in(state: &AppState, snapshot: Snapshot, address: Stri
     let went_out = earlier.spent || surfaced(&sent);
     let went_out_unclear = earlier.spent_unclear || surfaced_mempool(&sent);
     let (_, v2_book) = state.payment_books(&snapshot)?;
-    let change = v2_change(state, &snapshot, &v2_book, &chain)?.ok();
+    let change = v2_change(state, &snapshot, &v2_book, &chain)?;
+    let change_blocked_reason = change.as_ref().err().copied().filter(|r| *r == "use_unsaved");
+    let change = change.ok();
     // Through the ML-DSA-44 leaf every usable coin of the address goes at once: the spend shows the key all
     // of them are locked to. When they do not fit in one transaction, that leaf is not offered here.
     let mldsa44_fits = mldsa44_fits(&template, &earlier.usable, &destination);
@@ -3038,6 +3055,7 @@ async fn plan_pq2_payment_in(state: &AppState, snapshot: Snapshot, address: Stri
             several_coins: plan.coins.len() > 1,
             change_address: change.as_ref().map(|c| c.address.clone()),
             change_blocked,
+            change_blocked_reason,
             rebuilt_from: rebuild.as_ref().map(|r| r.root.txid.clone()),
         }),
         v2: None,
@@ -3132,8 +3150,8 @@ async fn plan_v2_payment_in(
     }
     let others: Vec<&str> = own.watched.iter().filter(|a| a.v2.is_none()).map(|a| a.address.as_str()).collect();
     let pending = lookup.pending_everywhere(pending, &others, Some(&state.seen_coins), &mut flags).await?;
-    let earlier = earlier_payments(&sent, V2_ACCOUNT, &coins.spendable, &pending);
-    if !v2_conflicts_available(&sent, &earlier) {
+    let (earlier, conflicts_available) = earlier_payments_with_conflicts(&sent, V2_ACCOUNT, &coins.spendable, &pending);
+    if !conflicts_available {
         return Err(Failure::new(if exact.is_some() { "rebuild_not_possible" } else { "coins_changed" }));
     }
     inputs.retain(|i| earlier.usable.contains(&i.coin));
@@ -3345,7 +3363,7 @@ async fn send_plan<F: Future<Output = bool>>(
     let book_op = state.book_ops.lock().await;
     state.still_current(&snapshot)?;
     let (pq2, book) = state.payment_books(&snapshot)?;
-    check_known_outputs(&pending, pq2.as_ref(), &book)?;
+    state.with_v2_session(&snapshot.v2, |session| check_known_outputs(session, &pending, pq2.as_ref(), &book))?;
     if let Some(v2) = &pending.v2 {
         let chain = current_chain(&state.sources, &mut Flags::default()).await;
         state.current(&snapshot)?;
@@ -3353,7 +3371,7 @@ async fn send_plan<F: Future<Output = bool>>(
         if let Ok(chain) = &chain {
             check_v2_inputs(chain, &v2.inputs)?;
             let (pq2, book) = state.payment_books(&snapshot)?;
-            check_payment_outputs(&pending, pq2.as_ref(), &book, chain)?;
+            state.with_v2_session(&snapshot.v2, |session| check_payment_outputs(session, &pending, pq2.as_ref(), &book, chain))?;
         }
         if let Some(next) = hybrid_fallback(&pending, chain.as_ref().ok()) {
             return rebuild_v2_unsent(state, &snapshot, &pending, next).await;
@@ -3426,6 +3444,11 @@ async fn send_plan<F: Future<Output = bool>>(
         }
         if pending.pq2.is_some() && !chain.pq2_spendable {
             return Err(Failure::new("chain_changed"));
+        }
+        if let Some(fixed) = account.as_ref().filter(|a| a.kind() != Kind::Pq2) {
+            if !shown(fixed.kind(), &chain) || path_now(fixed.kind(), &chain) != Some(fixed.path) {
+                return Err(Failure::new("chain_changed"));
+            }
         }
         if payment_lock_time(&chain, outputs, "chain_changed")? != pending.plan.lock_time {
             return Err(Failure::new("chain_changed"));
@@ -3557,12 +3580,12 @@ fn rebuild_versions(state: &AppState, snapshot: &Snapshot, pending: &PendingPaym
 fn commit_v2_change(state: &AppState, snapshot: &Snapshot, pending: &PendingPayment) -> Res<()> {
     let pq2 = snapshot.bound.as_ref().map(|_| state.book()).transpose()?;
     state.edit_v2_book_with_session(&snapshot.v2, |session, book| {
-        check_known_outputs(pending, pq2.as_ref(), book)?;
+        check_known_outputs(session, pending, pq2.as_ref(), book)?;
         let Some(change) = &pending.change else { return Ok(()) };
-        check_v2_change_index(book, change)?;
-        if v2_change_has_unsaved_use(session, change.template, change.index) {
-            return Err(Failure::new("v2_book_unavailable"));
+        if !session.v2_unsaved_uses.is_empty() {
+            return Err(Failure::new("v2_use_unsaved"));
         }
+        check_v2_change_index(session, book, change)?;
         if !book.template_mut(change.template).chains[change.chain as usize].issue(change.index, &change.address) {
             return Err(Failure::new("coins_changed"));
         }
@@ -3658,7 +3681,7 @@ async fn recheck_payment(state: &AppState, snapshot: &Snapshot, pending: &mut Pe
     let lookup = CoinLookup::payment(state, snapshot);
     let (account, coins, spending) = if let Some(v2) = &pending.v2 {
         check_v2_inputs(&chain, &v2.inputs)?;
-        check_payment_outputs(pending, own.pq2.as_ref(), &own.v2, &chain)?;
+        state.with_v2_session(&snapshot.v2, |session| check_payment_outputs(session, pending, own.pq2.as_ref(), &own.v2, &chain))?;
         if let Some(next) = hybrid_fallback(pending, Some(&chain)) {
             pending.v2.as_mut().expect("a hybrid input").hybrid_floor = Some(next);
             return Err(Failure::new("v2_leaf_changed"));
@@ -3695,7 +3718,7 @@ async fn recheck_payment(state: &AppState, snapshot: &Snapshot, pending: &mut Pe
                 account
             }
         };
-        check_payment_outputs(pending, own.pq2.as_ref(), &own.v2, &chain)?;
+        state.with_v2_session(&snapshot.v2, |session| check_payment_outputs(session, pending, own.pq2.as_ref(), &own.v2, &chain))?;
         let coins = lookup.coins(&account.template.address, None, &mut flags).await?;
         let unspent: HashMap<String, u64> = coins.spendable.iter().map(|c| (c.outpoint(), c.sats)).collect();
         if !pending.plan.coins.iter().all(|c| unspent.get(&c.outpoint()) == Some(&c.sats)) {
@@ -3722,11 +3745,11 @@ async fn recheck_payment(state: &AppState, snapshot: &Snapshot, pending: &mut Pe
     }).map(|t| t.address.as_str()).collect();
     let spending = lookup.pending_everywhere(spending, &others, None, &mut flags).await?;
     let account_name = if pending.v2.is_some() { V2_ACCOUNT.into() } else { pending_account(pending) };
-    let earlier = earlier_payments(&sent, &account_name, &coins.spendable, &spending);
+    let (earlier, conflicts_available) = earlier_payments_with_conflicts(&sent, &account_name, &coins.spendable, &spending);
     if pending.v2.is_some() {
         let planned = &pending.plan.coins;
         let usable = |c: &Coin| earlier.usable.iter().any(|u| u.txid == c.txid && u.vout == c.vout && u.sats == c.sats);
-        if !planned.iter().all(usable) || !v2_conflicts_available(&sent, &earlier)
+        if !planned.iter().all(usable) || !conflicts_available
             || earlier.covers.iter().any(|set| !set.iter().any(|c| planned.iter().any(|p| p.txid == c.txid && p.vout == c.vout)))
         {
             return Err(Failure::new("coins_changed"));
@@ -3745,8 +3768,9 @@ fn check_v2_inputs(chain: &Chain, inputs: &[V2Input]) -> Res<()> {
     Ok(())
 }
 
-fn check_known_outputs(pending: &PendingPayment, pq2: Option<&Book>, book: &V2Book) -> Res<()> {
-    let (now, _) = destination_outputs(pq2, book, &pending.destination.address);
+fn check_known_outputs(session: &mut Session, pending: &PendingPayment, pq2: Option<&Book>, book: &V2Book) -> Res<()> {
+    let template = session.find_v2_address(book, &pending.destination.address)?.map(|(t, _, _)| t);
+    let now = destination_outputs(pq2, template, &pending.destination.address);
     if !pending.outputs().contains(now) {
         return Err(Failure::new("chain_changed"));
     }
@@ -3763,23 +3787,23 @@ fn check_known_outputs(pending: &PendingPayment, pq2: Option<&Book>, book: &V2Bo
     Ok(())
 }
 
-fn check_payment_outputs(pending: &PendingPayment, pq2: Option<&Book>, book: &V2Book, chain: &Chain) -> Res<()> {
-    check_known_outputs(pending, pq2, book)?;
+fn check_payment_outputs(session: &mut Session, pending: &PendingPayment, pq2: Option<&Book>, book: &V2Book, chain: &Chain) -> Res<()> {
+    check_known_outputs(session, pending, pq2, book)?;
     if payment_lock_time(chain, pending.outputs(), "chain_changed")? != pending.plan.lock_time {
         return Err(Failure::new("chain_changed"));
     }
     if let Some(change) = &pending.change {
-        check_v2_change_index(book, change)?;
+        check_v2_change_index(session, book, change)?;
     }
     Ok(())
 }
 
-fn check_v2_change_index(book: &V2Book, change: &V2BookAddress) -> Res<()> {
+fn check_v2_change_index(session: &mut Session, book: &V2Book, change: &V2BookAddress) -> Res<()> {
     if book.scan_needed {
         return Err(Failure::new("v2_scan_needed"));
     }
     if book.template(change.template).chains[change.chain as usize].next() != Some(change.index)
-        || book.find(&change.address).is_some()
+        || session.find_v2_address(book, &change.address)?.is_some()
     {
         return Err(Failure::new("coins_changed"));
     }
@@ -3811,15 +3835,15 @@ fn record_allowed(state: &AppState, sent: &[Sent], pending: &PendingSend, coins:
     if sent.iter().any(|s| s.status == "submitting") {
         return Err(Failure::new("sending"));
     }
-    if sent.iter().any(|s| s.status == "mempool" && !same(s) && shared(s)) {
+    if record.from != V2_ACCOUNT && sent.iter().any(|s| s.status == "mempool" && !same(s) && shared(s)) {
         return Err(Failure::new("coins_changed"));
     }
     // The wallet's other payments as they are now, after the dialog: one still being sent when the plan
     // was made may since need covering (this payment must spend one of its coins), or a warning the
     // plan was made without. Then the payment is reviewed again.
     let account = if record.from == V2_ACCOUNT { V2_ACCOUNT.into() } else { pending_account(pending) };
-    let earlier = earlier_payments(sent, &account, &coins.spendable, spending);
-    if record.from == V2_ACCOUNT && (!v2_conflicts_available(sent, &earlier)
+    let (earlier, conflicts_available) = earlier_payments_with_conflicts(sent, &account, &coins.spendable, spending);
+    if record.from == V2_ACCOUNT && (!conflicts_available
         || !record.outpoints.iter().all(|point| earlier.usable.iter().any(|c| c.outpoint() == *point)))
     {
         return Err(Failure::new("coins_changed"));
@@ -4023,16 +4047,16 @@ struct PendingCoins {
 /// overview's refresh (30 s), so that the addresses a payment does not pay from are not asked for again.
 const SEEN_FOR: Duration = Duration::from_secs(60);
 
-type SeenCoins = Mutex<HashMap<String, (Instant, Coins)>>;
+type SeenCoins = Mutex<HashMap<String, (Instant, Answer<Coins>)>>;
 
 /// Keeps a successful lookup of an address's coins (`AppState::seen_coins`), made under `generation`: only while
 /// that is still the session's. The check and the insert are under the cache's lock, and locking empties the
 /// cache after it moves the generation on, so a lookup of a locked session never stays.
-fn remember(state: &AppState, generation: u64, address: &str, found: &Result<Coins, ApiError>) {
-    if let Ok(coins) = found {
+fn remember(state: &AppState, generation: u64, address: &str, answer: &Answer<Result<Coins, ApiError>>) {
+    if let Ok(coins) = &answer.value {
         let mut seen = guard(&state.seen_coins);
         if state.generation() == generation {
-            seen.insert(address.to_string(), (Instant::now(), coins.clone()));
+            seen.insert(address.to_string(), (Instant::now(), Answer { value: coins.clone(), flags: answer.flags }));
         }
     }
 }
@@ -4068,15 +4092,18 @@ impl<'a> CoinLookup<'a> {
         if let Some((state, snapshot)) = self.session {
             state.current(snapshot)?;
             state.still_v2_open(&snapshot.v2)?;
-            remember(state, snapshot.generation, address, &answer.value);
+            remember(state, snapshot.generation, address, &answer);
         }
         Ok(answer)
     }
 
     async fn coins(&self, address: &str, seen: Option<&SeenCoins>, flags: &mut Flags) -> Res<Coins> {
-        let recent = seen.and_then(|seen| guard(seen).get(address).filter(|(at, _)| at.elapsed() <= SEEN_FOR).map(|(_, c)| c.clone()));
+        let recent = seen.and_then(|seen| {
+            guard(seen).get(address).filter(|(at, _)| at.elapsed() <= SEEN_FOR)
+                .map(|(_, answer)| Answer { value: answer.value.clone(), flags: answer.flags })
+        });
         match recent {
-            Some(coins) => Ok(coins),
+            Some(answer) => Ok(flags.take(answer)),
             None => Ok(flags.take(self.fresh(address).await?)?),
         }
     }
@@ -4158,16 +4185,29 @@ struct Earlier {
 }
 
 fn earlier_payments(sent: &[Sent], account: &str, spendable: &[Coin], pending: &PendingCoins) -> Earlier {
-    let coins_of = |statuses: &[&str]| -> HashSet<String> {
-        sent.iter().filter(|s| !unclear(s) && statuses.contains(&s.status.as_str())).flat_map(|s| s.outpoints.iter().cloned()).collect()
-    };
-    // Mempool inputs stay unavailable, but only proven payments settle an unclear payment.
-    let in_flight = coins_of(&["submitting", "mempool"]);
-    let taken: HashSet<String> = sent.iter().filter(|s| s.proven()).flat_map(|s| s.outpoints.iter().cloned()).collect();
+    earlier_payments_with_conflicts(sent, account, spendable, pending).0
+}
+
+/// Also checks whether every earlier version 2 payment that needs a conflict has a usable coin.
+fn earlier_payments_with_conflicts(sent: &[Sent], account: &str, spendable: &[Coin], pending: &PendingCoins) -> (Earlier, bool) {
+    let v2 = account == V2_ACCOUNT;
     let pending_points: HashSet<String> = pending.coins.iter().map(Coin::outpoint).collect();
+    let unspent: HashSet<String> = if v2 {
+        spendable.iter().map(Coin::outpoint).filter(|o| !pending_points.contains(o)).collect()
+    } else {
+        HashSet::new()
+    };
+    let stale_mempool = |s: &Sent| {
+        v2 && s.from == V2_ACCOUNT && s.status == "mempool" && !s.outpoints.is_empty()
+            && s.outpoints.iter().all(|o| unspent.contains(o))
+    };
+    let in_flight: HashSet<String> = sent.iter()
+        .filter(|s| s.status == "submitting" || (s.status == "mempool" && !stale_mempool(s)))
+        .flat_map(|s| s.outpoints.iter().cloned()).collect();
+    let taken: HashSet<String> = sent.iter().filter(|s| s.proven()).flat_map(|s| s.outpoints.iter().cloned()).collect();
     let usable: Vec<Coin> = spendable.iter().filter(|c| {
         let point = c.outpoint();
-        !in_flight.contains(&point) && (account != V2_ACCOUNT || (!taken.contains(&point) && !pending_points.contains(&point)))
+        !in_flight.contains(&point) && (!v2 || (!taken.contains(&point) && !pending_points.contains(&point)))
     }).cloned().collect();
     let recorded: HashSet<(&str, &str)> = sent.iter().flat_map(|s| s.outpoints.iter().map(move |o| (s.txid.as_str(), o.as_str()))).collect();
     let unrecorded = pending.coins.iter().any(|c| {
@@ -4180,12 +4220,14 @@ fn earlier_payments(sent: &[Sent], account: &str, spendable: &[Coin], pending: &
     });
     let spending: HashSet<String> = pending_points.into_iter().chain(in_flight).collect();
     let mut e = Earlier { usable: Vec::new(), required: Vec::new(), replaces: Vec::new(), covers: Vec::new(), spent: false, spent_unclear: false, elsewhere: false, elsewhere_unclear: false, unrecorded };
-    for s in sent.iter().filter(|s| unclear(s) || refused(s)) {
+    let mut conflicts_available = true;
+    for s in sent.iter().filter(|s| unclear(s) || refused(s) || stale_mempool(s)) {
         if s.outpoints.iter().any(|o| taken.contains(o)) {
             // A proven payment spends one of its coins: it cannot go through.
             continue;
         }
         if account_of(s) != account || s.outpoints.is_empty() {
+            conflicts_available &= !(v2 && s.from == V2_ACCOUNT);
             e.elsewhere = true;
             e.elsewhere_unclear |= s.status != "confirmed";
             continue;
@@ -4194,7 +4236,7 @@ fn earlier_payments(sent: &[Sent], account: &str, spendable: &[Coin], pending: &
         e.spent |= spending_coin;
         e.spent_unclear |= spending_coin && s.status != "confirmed";
         let candidates = usable.iter().filter(|c| s.outpoints.contains(&c.outpoint()));
-        let largest = if account == V2_ACCOUNT {
+        let largest = if v2 {
             candidates.max_by(|a, b| a.sats.cmp(&b.sats).then_with(|| b.txid.cmp(&a.txid)).then_with(|| b.vout.cmp(&a.vout)))
         } else {
             candidates.max_by_key(|c| c.sats)
@@ -4208,21 +4250,14 @@ fn earlier_payments(sent: &[Sent], account: &str, spendable: &[Coin], pending: &
                 e.covers.push(usable.iter().filter(|c| s.outpoints.contains(&c.outpoint())).cloned().collect());
             }
             None => {
+                conflicts_available &= !v2;
                 e.spent = true;
                 e.spent_unclear |= s.status != "confirmed";
             }
         }
     }
     e.usable = usable;
-    e
-}
-
-/// With no usable conflict, only a proven payment can remove the earlier version 2 payment's requirement.
-fn v2_conflicts_available(sent: &[Sent], earlier: &Earlier) -> bool {
-    let proven: HashSet<&str> = sent.iter().filter(|s| s.proven()).flat_map(|s| s.outpoints.iter().map(String::as_str)).collect();
-    sent.iter().filter(|s| s.from == V2_ACCOUNT && (unclear(s) || refused(s))).all(|s| {
-        earlier.replaces.contains(&s.txid) || s.outpoints.iter().any(|o| proven.contains(o.as_str()))
-    })
+    (e, conflicts_available)
 }
 
 impl Earlier {
@@ -9756,6 +9791,38 @@ mod pq2_tests {
             }
         }
 
+        #[test]
+        fn an_unsaved_overview_use_blocks_v2_change_at_review_and_commit() {
+            let tip = H5 + MARGIN;
+            let w = wallet("v2-unsaved-change", words(0x61), true, m5_state(tip, false, false));
+            fund_v2(&w, C0Pq2, 'a', 250_000);
+            let pq2 = block(new_pq2_address(&w.state)).unwrap().address;
+            guard(&w.net.utxos).insert(pq2.clone(), vec![utxo('b', 0, 250_000, H5)]);
+            let before = plan_v2(&w, "0.001", false).unwrap();
+            assert_eq!(before.v2.as_ref().unwrap().change_template, Some("e4-hybrid3"));
+
+            let paid = reserve(&w, C0Pq2, CHANGE_CHAIN, 0, None);
+            guard(&w.net.history).insert(paid, tip);
+            w.state.fail_v2_book_writes.store(1, Ordering::SeqCst);
+            assert_eq!(view(&w).blocked, Some("use_unsaved"));
+            assert!(!book(&w).scan_needed);
+
+            assert_eq!(confirm_v2(&w, &before).unwrap_err().code, "v2_use_unsaved");
+            assert!(book(&w).template(E4Hybrid3).chains[1].handed_out.is_empty());
+            assert!(guard(&w.net.broadcasts).is_empty() && store::load::<Vec<Sent>>(&w.state.sent_path()).is_empty());
+            assert_eq!(plan_v2(&w, "0.001", false).unwrap_err().code, "v2_no_change");
+            let all = plan_v2(&w, "all", false).unwrap();
+            assert_eq!(all.v2.unwrap().change_blocked, Some("use_unsaved"));
+            assert_eq!(all.change, 0);
+
+            let plan_pq2 = |amount: &str| block(plan_pq2_payment(&w.state, pq2.clone(), elsewhere(), amount.into(), None, None));
+            assert_eq!(plan_pq2("0.001").unwrap_err().code, "pq2_change_limit");
+            let all = plan_pq2("all").unwrap();
+            let pq2 = all.pq2.unwrap();
+            assert!(pq2.change_blocked && pq2.change_address.is_none());
+            assert_eq!(pq2.change_blocked_reason, Some("use_unsaved"));
+        }
+
 
         #[test]
         fn fixed_payments_recognize_v2_destinations_even_when_reserved() {
@@ -9792,6 +9859,64 @@ mod pq2_tests {
             assert!(!plan.to_self);
             let result = block(send_plan(&w.state, &plan.id, Some("en"), |_| {
                 assert_eq!(reserve(&w, E4Hybrid3, RECEIVE_CHAIN, 0, None), to);
+                std::future::ready(true)
+            }));
+            assert_eq!(result.unwrap_err().code, "chain_changed");
+            assert!(guard(&w.net.broadcasts).is_empty() && store::load::<Vec<Sent>>(&w.state.sent_path()).is_empty());
+        }
+
+        #[test]
+        fn a_v2_reservation_without_stored_text_is_an_own_destination() {
+            for during_dialog in [false, true] {
+                let w = wallet("v2-own-reservation", words(0x62), true, m5_state(H5 + MARGIN, false, false));
+                let from = w.state.templates().unwrap().0.address;
+                guard(&w.net.utxos).insert(from, vec![utxo('a', 0, 300_000, H5)]);
+                let to = address(&w, E4Hybrid3, CHANGE_CHAIN, 1);
+                let plan = block(plan_payment(&w.state, Kind::Schnorr, to.clone(), "all".into())).unwrap();
+                assert!(!plan.to_self);
+
+                let used = address(&w, E4Hybrid3, CHANGE_CHAIN, 0);
+                let extend = || edit(&w, |b| assert!(b.record_use(E4Hybrid3, CHANGE_CHAIN, 0, &used)));
+                if !during_dialog {
+                    extend();
+                }
+                *guard(&w.state.before_commit) = Some(Box::new(|_| panic!("the new own output must stop before commit")));
+                let result = block(send_plan(&w.state, &plan.id, Some("en"), |_| {
+                    assert!(during_dialog, "the new own output must stop before the dialog");
+                    extend();
+                    std::future::ready(true)
+                }));
+                assert_eq!(result.unwrap_err().code, "chain_changed");
+                assert!(guard(&w.net.broadcasts).is_empty() && store::load::<Vec<Sent>>(&w.state.sent_path()).is_empty());
+                let b = book(&w);
+                let c = &b.template(E4Hybrid3).chains[CHANGE_CHAIN as usize];
+                assert!(c.reserved().contains(&1) && !c.addresses.contains_key(&1));
+
+                *guard(&w.net.state) = m5_state(H5 + 5, false, false);
+                let plan = || block(plan_payment(&w.state, Kind::Schnorr, to.clone(), "all".into()));
+                assert_eq!(plan().unwrap_err().code, "destination_not_ready");
+                *guard(&w.net.state) = m5_state(H5 + MARGIN, false, false);
+                assert!(plan().unwrap().to_self);
+                assert_eq!(guard(&w.state.pending).as_ref().unwrap().plan.lock_time, H5);
+            }
+        }
+
+        #[test]
+        fn a_fixed_leaf_disabled_at_the_post_signing_read_stops_the_payment() {
+            let tip = H5 + MARGIN;
+            let chain = m5_state(tip, false, false);
+            let w = wallet("fixed-leaf-changed", words(0x63), true, chain.clone());
+            let from = w.state.templates().unwrap().2.address;
+            guard(&w.net.utxos).insert(from, vec![utxo('a', 0, 250_000, H5)]);
+            let to = issue_v2(&w, E4Hybrid3, RECEIVE_CHAIN, 0);
+            let plan = block(plan_payment(&w.state, Kind::Mixed, to, "all".into())).unwrap();
+            assert_eq!(plan.signature, Path::Schnorr);
+
+            let mut after = chain;
+            after["tripwire"]["tripwires"][0]["state"] = json!("missing");
+            after["tripwire"]["ec_disabled_next_block"] = json!(true);
+            let result = block(send_plan(&w.state, &plan.id, Some("en"), |_| {
+                *guard(&w.net.state) = after;
                 std::future::ready(true)
             }));
             assert_eq!(result.unwrap_err().code, "chain_changed");
@@ -9942,6 +10067,29 @@ mod pq2_tests {
         }
 
         #[test]
+        fn cached_coin_replies_keep_the_same_review_flags_as_fresh_replies() {
+            let w = wallet("v2-seen-flags", words(0x64), true, m5_state(H5 + MARGIN, false, false));
+            let only_one = fund_v2(&w, C0Pq2, 'a', 50_000);
+            let disagree = fund_v2(&w, E4Hybrid3, 'b', 50_000);
+            let fixed = w.state.templates().unwrap().0.address;
+            guard(&w.net.utxos).insert(fixed.clone(), vec![utxo('c', 0, 250_000, H5)]);
+            let mut peer_coins = guard(&w.net.utxos).clone();
+            peer_coins.remove(&disagree);
+            *guard(&w.net.utxos_b) = Some(peer_coins);
+            guard(&w.net.coin_failures).insert(only_one);
+            block(overview_of(&w.state)).unwrap();
+
+            guard(&w.net.asked).clear();
+            let plan = || block(plan_payment(&w.state, Kind::Schnorr, elsewhere(), "all".into())).unwrap();
+            let cached = plan();
+            assert_eq!(*guard(&w.net.asked), vec![fixed]);
+            guard(&w.state.seen_coins).clear();
+            let fresh = plan();
+            assert!(fresh.one_source && fresh.sources_disagree);
+            assert_eq!((cached.one_source, cached.sources_disagree), (fresh.one_source, fresh.sources_disagree));
+        }
+
+        #[test]
         fn the_v2_plan_reserves_room_for_twelve_hybrid_coins_and_reports_what_is_left() {
             let w = wallet("v2-input-limit", words(0x3e), true, m5_state(H5 + MARGIN, false, false));
             let addr = issue_v2(&w, E4Hybrid3, RECEIVE_CHAIN, 0);
@@ -9993,11 +10141,34 @@ mod pq2_tests {
         }
 
         #[test]
+        fn a_v2_mempool_record_with_fresh_unspent_inputs_requires_a_conflict() {
+            let w = wallet("v2-stale-mempool", words(0x65), true, m5_state(H5 + MARGIN, false, false));
+            fund_v2(&w, C0Pq2, 'a', 190_000);
+            let first = plan_v2(&w, "all", false).unwrap();
+            let sent = confirm_v2(&w, &first).unwrap();
+            guard(&w.net.status_failures).insert(sent.txid.clone());
+            fund_v2(&w, E4Hybrid3, 'b', 700_000);
+
+            let retry = plan_v2(&w, "0.005", false).unwrap();
+            let previous = store::load::<Vec<Sent>>(&w.state.sent_path()).remove(0);
+            assert_eq!(previous.status, "mempool");
+            assert_eq!((retry.replaces, retry.inputs), (1, 2));
+            assert_eq!(retry.v2.as_ref().unwrap().inputs[0].coin.outpoint(), previous.outpoints[0]);
+            assert!(matches!(confirm_v2(&w, &retry).unwrap().result, BroadcastResult::Sent { .. }));
+            let records = store::load::<Vec<Sent>>(&w.state.sent_path());
+            assert!(records[0].outpoints.contains(&previous.outpoints[0]));
+        }
+
+        #[test]
         fn mempool_inputs_stay_unusable_and_only_proven_conflicts_settle_v2_payments() {
             let w = wallet("v2-proven", words(0x42), true, m5_state(H5 + MARGIN, false, false));
             let first_addr = fund_v2(&w, C0Pq2, 'a', 190_000);
             let first = plan_v2(&w, "0.001", false).unwrap();
             let sent = confirm_v2(&w, &first).unwrap();
+            let mut spent = utxo('a', 0, 190_000, H5);
+            spent["spent_in_mempool"] = json!(true);
+            spent["spent_by"] = json!(sent.txid);
+            guard(&w.net.utxos).insert(first_addr.clone(), vec![spent]);
             guard(&w.net.txs).insert(sent.txid.clone(), json!({"status": "mempool"}));
             fund_v2(&w, E4Hybrid3, 'b', 700_000);
             let plan = plan_v2(&w, "all", false).unwrap();

@@ -7,7 +7,7 @@ use crate::keys::{KeyError, Keys, Pq2Keys};
 use crate::keys_v2::{self, Position, Roots, Template as V2Template};
 use crate::{mldsa, slhdsa};
 use crate::p2mr::{
-    Destination, Kind, Leaf, Path, Template, MLDSA44_KEY_VERSION, MLDSA44_SIGNATURE_CHUNKS, SCHNORR_KEY_VERSION, SLHDSA128S_KEY_VERSION,
+    self, Destination, Kind, Leaf, Path, Template, MLDSA44_KEY_VERSION, MLDSA44_SIGNATURE_CHUNKS, SCHNORR_KEY_VERSION, SLHDSA128S_KEY_VERSION,
     V2Tree, MLDSA44_CONTEXT, SLHDSA128S_CONTEXT, SLHDSA128S_SIGNATURE_CHUNKS,
 };
 use crate::tx::{
@@ -397,7 +397,7 @@ pub struct Signed {
 pub enum SignError {
     Key(KeyError),
     V2Derivation,
-    /// The signed transaction is not the size its fee was set for, or the fee is not the plan's.
+    /// The input's leaf proof, the signed size or the fee differs from the plan.
     Mismatch,
 }
 
@@ -488,47 +488,68 @@ pub fn sign_v2_plan(plan: &Plan, inputs: &[V2Input], roots: &Roots) -> Result<Si
     for (index, input) in inputs.iter().enumerate() {
         let position = Position::new(input.tree.template, i64::from(input.chain), i64::from(input.index))
             .map_err(|_| SignError::Mismatch)?;
-        let tree = keys_v2::tree(roots, position).map_err(|_| SignError::V2Derivation)?;
-        let leaf = tree.leaf(input.path).ok_or(SignError::Mismatch)?;
-        if tree.script_pubkey != input.tree.script_pubkey || tree.address != input.tree.address
-            || Some(leaf) != input.tree.leaf(input.path)
-        {
-            return Err(SignError::Mismatch);
-        }
-        let key_version = match input.path {
-            Path::Schnorr => SCHNORR_KEY_VERSION,
-            Path::Mldsa44 => MLDSA44_KEY_VERSION,
-            Path::Slhdsa128s => SLHDSA128S_KEY_VERSION,
+        let leaf = input.tree.leaf(input.path).ok_or(SignError::Mismatch)?;
+        let message = |script: Vec<u8>, key_version| {
+            check_v2_leaf(&input.tree, leaf, &script)?;
+            Ok(script_path_sighash(&tx, index, &spent, &leaf.hash, key_version))
         };
-        let message = script_path_sighash(&tx, index, &spent, &leaf.hash, key_version);
-        tx.inputs[index].witness = v2_witness(roots, position, input.path, &message, leaf)?;
+        let witness = v2_witness(roots, position, input.path, leaf, message)?;
+        tx.inputs[index].witness = witness;
     }
     finish(plan, tx)
 }
 
-fn v2_witness(roots: &Roots, position: Position, path: Path, message: &[u8; 32], leaf: &Leaf) -> Result<Vec<Vec<u8>>, SignError> {
+fn check_v2_leaf(tree: &V2Tree, leaf: &Leaf, script: &[u8]) -> Result<(), SignError> {
+    let (&header, proof) = leaf.control_block.split_first().ok_or(SignError::Mismatch)?;
+    let siblings = proof.chunks_exact(32);
+    if script != leaf.script.as_slice() || leaf.version & 1 != 0 || header != (leaf.version | 1)
+        || !siblings.remainder().is_empty()
+    {
+        return Err(SignError::Mismatch);
+    }
+    let mut root = p2mr::leaf_hash(script, leaf.version);
+    if root != leaf.hash {
+        return Err(SignError::Mismatch);
+    }
+    for sibling in siblings {
+        root = p2mr::branch_hash(&root, sibling.try_into().expect("a 32-byte sibling"));
+    }
+    let script_pubkey = tree.script_pubkey.as_slice();
+    if !p2mr::is_p2mr(script_pubkey) || &script_pubkey[2..] != root.as_slice() || p2mr::address(&root) != tree.address {
+        return Err(SignError::Mismatch);
+    }
+    Ok(())
+}
+
+fn v2_witness(
+    roots: &Roots, position: Position, path: Path, leaf: &Leaf,
+    message: impl FnOnce(Vec<u8>, u8) -> Result<[u8; 32], SignError>,
+) -> Result<Vec<Vec<u8>>, SignError> {
     match path {
         Path::Schnorr => {
             let key = keys_v2::schnorr(roots, position).map_err(|_| SignError::V2Derivation)?;
+            let message = message(p2mr::schnorr_leaf_script(&key.xonly().to_byte_array()), SCHNORR_KEY_VERSION)?;
             let mut aux = Zeroizing::new([0; 32]);
             getrandom::fill(&mut aux[..]).map_err(|_| SignError::Key(KeyError::Randomness))?;
-            let signature = key.sign_schnorr_with(message, &aux).map_err(|_| SignError::Key(KeyError::Schnorr))?;
+            let signature = key.sign_schnorr_with(&message, &aux).map_err(|_| SignError::Key(KeyError::Schnorr))?;
             Ok(schnorr_witness(&signature, leaf))
         }
         Path::Mldsa44 => {
             let key = keys_v2::mldsa44(roots, position).map_err(|_| SignError::V2Derivation)?;
+            let message = message(p2mr::mldsa44_leaf_script(&key.public), MLDSA44_KEY_VERSION)?;
             let error = SignError::Key(KeyError::Mldsa44);
-            let signature = mldsa::sign(message, MLDSA44_CONTEXT, &key.secret).map_err(|_| error)?;
-            if !mldsa::verify(&signature, message, MLDSA44_CONTEXT, &key.public) {
+            let signature = mldsa::sign(&message, MLDSA44_CONTEXT, &key.secret).map_err(|_| error)?;
+            if !mldsa::verify(&signature, &message, MLDSA44_CONTEXT, &key.public) {
                 return Err(error);
             }
             Ok(mldsa44_witness(&signature, leaf))
         }
         Path::Slhdsa128s => {
             let key = keys_v2::slhdsa128s(roots, position).map_err(|_| SignError::V2Derivation)?;
+            let message = message(p2mr::slhdsa128s_leaf_script(&key.public), SLHDSA128S_KEY_VERSION)?;
             let error = SignError::Key(KeyError::Slhdsa128s);
-            let signature = slhdsa::sign(message, SLHDSA128S_CONTEXT, &key.secret).map_err(|_| error)?;
-            if !slhdsa::verify(&signature, message, SLHDSA128S_CONTEXT, &key.public) {
+            let signature = slhdsa::sign(&message, SLHDSA128S_CONTEXT, &key.secret).map_err(|_| error)?;
+            if !slhdsa::verify(&signature, &message, SLHDSA128S_CONTEXT, &key.public) {
                 return Err(error);
             }
             Ok(slhdsa128s_witness(&signature[..], leaf))
@@ -604,6 +625,31 @@ mod tests {
         let (plan, mut inputs, _) = plan_v2_spend(&[coin], &[], &to, Amount::All, 0, None).unwrap();
         inputs[0].index = 1;
         assert_eq!(sign_v2_plan(&plan, &inputs, &roots).unwrap_err(), SignError::Mismatch);
+    }
+
+    #[test]
+    fn v2_signing_uses_the_selected_key_and_checks_the_leaf_proof() {
+        let roots = Roots::from_parts(Zeroizing::new([1; 32]), Zeroizing::new([2; 32]));
+        let position = Position::new(V2Template::E4Hybrid3, 0, 0).unwrap();
+        let tree = Arc::new(keys_v2::tree(&roots, position).unwrap());
+        let to = parse_destination(&tree.address).unwrap();
+        let coins = [v2_input(&tree, Path::Mldsa44, 0, 100_000), v2_input(&tree, Path::Slhdsa128s, 1, 90_000)];
+        let (plan, inputs, _) = plan_v2_spend(&coins, &[], &to, Amount::All, 0, None).unwrap();
+
+        // The planned control blocks already commit to the Schnorr leaf. Only the PQ root is needed.
+        let signing_roots = Roots::from_parts(Zeroizing::new([3; 32]), Zeroizing::new([2; 32]));
+        assert_eq!(sign_v2_plan(&plan, &inputs, &signing_roots).unwrap().sizes, plan.sizes);
+
+        let mut wrong_leaf = inputs.clone();
+        let other = Position::new(V2Template::E4Hybrid3, 0, 1).unwrap();
+        wrong_leaf[0].tree = Arc::new(keys_v2::tree(&roots, other).unwrap());
+        assert_eq!(sign_v2_plan(&plan, &wrong_leaf, &roots).unwrap_err(), SignError::Mismatch);
+
+        for byte in [0, 1] {
+            let mut wrong_block = inputs.clone();
+            Arc::make_mut(&mut wrong_block[0].tree).mldsa44_leaf.control_block[byte] ^= 1;
+            assert_eq!(sign_v2_plan(&plan, &wrong_block, &roots).unwrap_err(), SignError::Mismatch);
+        }
     }
 
     fn keys_of(seed_hex: &str) -> Keys {
