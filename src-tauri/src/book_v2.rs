@@ -187,6 +187,27 @@ mod tests {
     }
 
     #[test]
+    fn valid_requires_each_record_key_to_be_below_issued_on_every_chain() {
+        for template in TEMPLATES {
+            for chain in 0..2 {
+                for index in [0, 1, 2] {
+                    let c = ChainBook { issued: 1, ..ChainBook::default() };
+                    for (field, records) in [
+                        ("handed_out", ChainBook { handed_out: [index].into(), ..c.clone() }),
+                        ("used", ChainBook { used: [index].into(), ..c.clone() }),
+                        ("addresses", ChainBook { addresses: [(index, addr(template, chain as u32, index))].into(), ..c.clone() }),
+                        ("checked", ChainBook { checked: [(index, 55_000)].into(), ..c }),
+                    ] {
+                        let mut book = Book::new("wallet", true);
+                        book.template_mut(template).chains[chain] = records;
+                        assert_eq!(book.valid(), index < 1, "{} chain {chain}, {field} index {index}", template.name());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_version_one_file_has_all_three_template_keys_and_each_chains_fields() {
         let mut book = Book::new("wallet", false);
         assert!(book.scan_needed && !book.e2pq2);

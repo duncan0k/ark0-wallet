@@ -152,7 +152,9 @@ struct Session {
     v2_roots: Roots,
     v2_wallet: String,
     /// Version 2 trees by template name, chain and index (public data only).
-    v2: HashMap<(&'static str, u32, u32), V2Tree>,
+    v2: HashMap<V2Index, V2Tree>,
+    /// Uses seen by an overview that the version 2 book could not save.
+    v2_unsaved_uses: BTreeMap<V2Index, V2BookAddress>,
 }
 
 impl Session {
@@ -184,6 +186,7 @@ impl Session {
             v2_roots,
             v2_wallet,
             v2,
+            v2_unsaved_uses: BTreeMap::new(),
         })
     }
 
@@ -618,10 +621,50 @@ impl AppState {
     fn edit_v2_book_of<R>(&self, bound: &V2Bound, change: impl FnOnce(&mut V2Book) -> R) -> Res<R> {
         let session = guard(&self.session);
         self.check_v2_session(session.as_ref(), bound)?;
+        self.edit_v2_wallet_book(&bound.wallet, change)
+    }
+
+    /// The caller holds the checked session throughout this edit.
+    fn edit_v2_wallet_book<R>(&self, wallet: &str, change: impl FnOnce(&mut V2Book) -> R) -> Res<R> {
         self.edit_v2_book_raw(|book| match book {
-            Some(b) if b.wallet == bound.wallet && b.valid() => Ok(change(b)),
+            Some(b) if b.wallet == wallet && b.valid() => Ok(change(b)),
             _ => Err(Failure::new("v2_book_unavailable")),
         })?
+    }
+
+    fn save_v2_overview_uses(&self, bound: &V2Bound, used: &[&V2BookAddress], change: impl FnOnce(&mut V2Book)) -> Res<()> {
+        let mut session = guard(&self.session);
+        self.check_v2_session(session.as_ref(), bound)?;
+        let unsaved = &mut session.as_mut().expect("checked open session").v2_unsaved_uses;
+        let saved = self.edit_v2_wallet_book(&bound.wallet, |book| {
+            change(book);
+            for entry in used {
+                entry.record_use(book);
+            }
+        });
+        for &entry in used {
+            if saved.is_ok() {
+                unsaved.remove(&entry.key());
+            } else {
+                unsaved.insert(entry.key(), entry.clone());
+            }
+        }
+        saved
+    }
+
+    fn retry_v2_overview_uses(&self, bound: &V2Bound) -> Res<()> {
+        let mut session = guard(&self.session);
+        self.check_v2_session(session.as_ref(), bound)?;
+        let unsaved = &mut session.as_mut().expect("checked open session").v2_unsaved_uses;
+        if !unsaved.is_empty() {
+            self.edit_v2_wallet_book(&bound.wallet, |book| {
+                for entry in unsaved.values() {
+                    entry.record_use(book);
+                }
+            })?;
+            unsaved.clear();
+        }
+        Ok(())
     }
 
     fn check_v2_session(&self, session: Option<&Session>, bound: &V2Bound) -> Res<()> {
@@ -1531,8 +1574,9 @@ async fn v2_watched_address(
     let coins = answer.value?;
     let mut complete = coins.incoming_complete && !coins.truncated && !answer.flags.disagree;
     if anything_paid(&coins) {
-        match state.edit_v2_book_of(bound, |b| b.record_use(template, c, index, address)) {
-            Ok(_) => {}
+        let entry = V2BookAddress { template, chain: c, index, address: address.to_string() };
+        match state.save_v2_overview_uses(bound, &[&entry], |_| {}) {
+            Ok(()) => {}
             Err(f) if f.code == "locked" => return Err(f),
             Err(_) => complete = false,
         }
@@ -1565,18 +1609,12 @@ async fn v2_watched_address(
     })
 }
 
-fn v2_current_address(
-    state: &AppState,
-    bound: &V2Bound,
-    book: &V2Book,
-    template: V2Template,
-    looked_up: &HashMap<(&'static str, u32, u32), bool>,
-) -> Res<Option<String>> {
+fn v2_current_address(session: &mut Session, book: &V2Book, template: V2Template) -> Res<Option<String>> {
     let c = &book.template(template).chains[RECEIVE_CHAIN as usize];
     let Some(&index) = c.handed_out.iter().rev().find(|&&i| {
-        !c.used.contains(&i) && looked_up.get(&(template.name(), RECEIVE_CHAIN, i)) != Some(&true)
+        !c.used.contains(&i) && !session.v2_unsaved_uses.contains_key(&(template.name(), RECEIVE_CHAIN, i))
     }) else { return Ok(None) };
-    let address = state.v2_tree_of(bound, template, RECEIVE_CHAIN, index)?.address;
+    let address = session.v2_tree(template, RECEIVE_CHAIN, index)?.address;
     if c.addresses.get(&index) != Some(&address) {
         return Err(Failure::new("v2_book_unavailable"));
     }
@@ -1586,19 +1624,25 @@ fn v2_current_address(
 /// Both default templates and the optional template keep their watched addresses after a gate or
 /// option changes. Only the current receiving address follows the default gate.
 async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -> Res<V2View> {
-    let read_book = || match state.edit_v2_book_of(bound, |b| b.clone()) {
-        Ok(book) => Ok(Some(book)),
-        Err(f) if f.code == "v2_book_unavailable" => Ok(None),
-        Err(f) => Err(f),
+    let mut complete = match state.retry_v2_overview_uses(bound) {
+        Ok(()) => true,
+        Err(f) if f.code == "locked" => return Err(f),
+        Err(_) => false,
     };
-    let mut complete = match chain {
-        Some(chain) => check_v2_reserved(state, bound, chain.tip).await?,
+    let mut covered = HashSet::new();
+    complete &= match chain {
+        Some(chain) => check_v2_reserved(state, bound, chain.tip, &mut covered).await?,
         None => false,
     };
-    // Keep empty lookups too, and remember payments even when their uses could not be saved.
-    let mut looked_up = HashMap::new();
+    let initial = match state.edit_v2_book_of(bound, |b| b.clone()) {
+        Ok(book) => Some(book),
+        Err(f) if f.code == "v2_book_unavailable" => None,
+        Err(f) => return Err(f),
+    };
+    // Keep empty lookups too.
+    let mut looked_up = HashSet::new();
     let mut templates: BTreeMap<_, V2TemplateView> = V2_TEMPLATES.into_iter().map(|t| (t.name(), V2TemplateView::default())).collect();
-    if let (Some(chain), Some(initial)) = (chain, read_book()?) {
+    if let (Some(chain), Some(initial)) = (chain, initial) {
         for t in V2_TEMPLATES {
             let view = templates.get_mut(t.name()).expect("the view has all three templates");
             for (c, chain_book) in initial.template(t).chains.iter().enumerate() {
@@ -1610,12 +1654,11 @@ async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -
                     match v2_watched_address(state, bound, chain, t, c as u32, index, address).await {
                         Ok(address) => {
                             complete &= address.complete;
-                            let paid = !address.coins.is_empty();
-                            looked_up.insert((t.name(), address.chain, index), paid);
+                            looked_up.insert((t.name(), address.chain, index));
                             view.spendable += address.spendable;
                             view.pending += address.pending;
                             view.incoming += address.incoming;
-                            if paid {
+                            if !address.coins.is_empty() {
                                 view.addresses.push(address);
                             }
                         }
@@ -1631,23 +1674,39 @@ async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -
     state.answered_v2(bound)?;
     let receiving_chain = receiving_chain.ok();
     complete &= receiving_chain.is_some();
+    if let (Some(before), Some(after)) = (chain, &receiving_chain) {
+        if after.tip < before.tip {
+            lower_v2_reserved_watermarks(state, bound, after.tip)?;
+            complete = false;
+        }
+    }
     let template = receiving_chain.as_ref().and_then(v2_default_template);
-    let book = read_book()?;
     let mut current_address = None;
+    let book = {
+        // Read the book and choose the address under the same lock as the unsaved uses.
+        let mut session = guard(&state.session);
+        state.check_v2_session(session.as_ref(), bound)?;
+        let book = state.edit_v2_wallet_book(&bound.wallet, |b| b.clone()).ok();
+        if let (Some(book), Some(t)) = (&book, template.filter(|_| !bound.legacy)) {
+            match v2_current_address(session.as_mut().expect("checked open session"), book, t) {
+                Ok(address) => current_address = address,
+                Err(_) => complete = false,
+            }
+        }
+        book
+    };
     if let Some(book) = &book {
         for t in V2_TEMPLATES {
             let template_book = book.template(t);
             templates.get_mut(t.name()).expect("the view has all three templates").progress = template_book.into();
-            complete &= template_book.chains.iter().enumerate().all(|(c, chain)| {
-                chain.watched().into_iter().all(|i| looked_up.contains_key(&(t.name(), c as u32, i)))
+            let needs_history = receiving_chain.as_ref().is_some_and(|chain| {
+                v2_first_height(t, crate::net::network()).is_some_and(|start| start <= chain.tip)
             });
-        }
-        if let Some(t) = template.filter(|_| !bound.legacy) {
-            match v2_current_address(state, bound, book, t, &looked_up) {
-                Ok(address) => current_address = address,
-                Err(f) if f.code == "locked" => return Err(f),
-                Err(_) => complete = false,
-            }
+            complete = complete && template_book.chains.iter().enumerate().all(|(c, chain)| {
+                let c = c as u32;
+                chain.watched().into_iter().all(|i| looked_up.contains(&(t.name(), c, i)))
+                    && (!needs_history || chain.reserved().into_iter().all(|i| covered.contains(&(t.name(), c, i))))
+            });
         }
     } else {
         complete = false;
@@ -2186,17 +2245,18 @@ async fn scan_v2_chain(
                 return Err(Failure::new("history_unavailable"));
             }
             for (index, (address, used)) in (at..end).zip(part.iter().zip(history.used)) {
-                let coins = v2_coins(state, bound, address).await?;
+                let answer = v2_coins(state, bound, address).await?;
                 if used {
                     continue;
                 }
-                let coins = coins.value?;
+                let coins = answer.value?;
                 if anything_paid(&coins) {
                     if state.edit_v2_book_of(bound, |b| b.template_mut(template).chains[c].mark_used(index, address))? {
                         found += 1;
                     }
-                } else {
-                    complete &= coins.incoming_complete && !coins.truncated;
+                } else if !coins.incoming_complete || coins.truncated || answer.flags.disagree {
+                    // Uncertain replies cannot establish that an index is unused. A saved use suffices.
+                    complete &= state.edit_v2_book_of(bound, |b| b.template(template).chains[c].used.contains(&index))?;
                 }
             }
             addresses.extend(part);
@@ -2253,21 +2313,52 @@ async fn v2_history_since(state: &AppState, bound: &V2Bound, addresses: &[String
     Ok((history.used, (retry.tip_height >= again).then_some(retry.tip_height)))
 }
 
-struct V2Reserved {
+type V2Index = (&'static str, u32, u32);
+
+#[derive(Clone)]
+struct V2BookAddress {
     template: V2Template,
     chain: u32,
     index: u32,
     address: String,
 }
 
-async fn check_v2_reserved(state: &AppState, bound: &V2Bound, tip: u32) -> Res<bool> {
+impl V2BookAddress {
+    fn key(&self) -> V2Index {
+        (self.template.name(), self.chain, self.index)
+    }
+
+    fn record_use(&self, book: &mut V2Book) {
+        book.record_use(self.template, self.chain, self.index, &self.address);
+    }
+}
+
+fn lower_v2_reserved_watermarks(state: &AppState, bound: &V2Bound, tip: u32) -> Res<()> {
+    let Ok(_book_op) = state.v2_book_ops.try_lock() else { return Ok(()) };
+    match state.edit_v2_book_of(bound, |b| {
+        for template in V2_TEMPLATES {
+            for chain in &mut b.template_mut(template).chains {
+                for (index, height) in &mut chain.checked {
+                    if !chain.handed_out.contains(index) && !chain.used.contains(index) {
+                        *height = (*height).min(tip);
+                    }
+                }
+            }
+        }
+    }) {
+        Err(f) if f.code == "locked" => Err(f),
+        _ => Ok(()),
+    }
+}
+
+async fn check_v2_reserved(state: &AppState, bound: &V2Bound, tip: u32, covered: &mut HashSet<V2Index>) -> Res<bool> {
     let Ok(_book_op) = state.v2_book_ops.try_lock() else { return Ok(false) };
     let book = match state.edit_v2_book_of(bound, |b| b.clone()) {
         Ok(book) => book,
         Err(f) if f.code == "v2_book_unavailable" => return Ok(false),
         Err(f) => return Err(f),
     };
-    let mut by_height: BTreeMap<(u32, u32), Vec<V2Reserved>> = BTreeMap::new();
+    let mut by_height: BTreeMap<(u32, u32), Vec<V2BookAddress>> = BTreeMap::new();
     let mut lowered = Vec::new();
     let mut complete = true;
     for template in V2_TEMPLATES {
@@ -2288,7 +2379,7 @@ async fn check_v2_reserved(state: &AppState, bound: &V2Bound, tip: u32) -> Res<b
                     // A use may have extended this range since its last recovery scan.
                     None => state.v2_tree_of(bound, template, c as u32, index)?.address,
                 };
-                by_height.entry((start, from)).or_default().push(V2Reserved { template, chain: c as u32, index, address });
+                by_height.entry((start, from)).or_default().push(V2BookAddress { template, chain: c as u32, index, address });
             }
         }
     }
@@ -2308,6 +2399,7 @@ async fn check_v2_reserved(state: &AppState, bound: &V2Bound, tip: u32) -> Res<b
                     }
                 } else if let Some(tip) = covered_tip {
                     checked.push((entry, tip));
+                    covered.insert(entry.key());
                 }
             }
             if covered_tip.is_none() {
@@ -2319,8 +2411,8 @@ async fn check_v2_reserved(state: &AppState, bound: &V2Bound, tip: u32) -> Res<b
     if lowered.is_empty() && checked.is_empty() && found.is_empty() {
         return Ok(complete);
     }
-    // Save the uses and watermarks together. A failed write leaves these blocks to be checked again.
-    match state.edit_v2_book_of(bound, |b| {
+    // Save the uses and watermarks together. Retry unsaved uses without advancing these watermarks.
+    match state.save_v2_overview_uses(bound, &found, |b| {
         for (template, c, index) in lowered {
             if let Some(height) = b.template_mut(template).chains[c].checked.get_mut(&index) {
                 *height = (*height).min(tip);
@@ -2332,9 +2424,6 @@ async fn check_v2_reserved(state: &AppState, bound: &V2Bound, tip: u32) -> Res<b
                 c.addresses.entry(entry.index).or_insert_with(|| entry.address.clone());
                 c.checked.insert(entry.index, tip);
             }
-        }
-        for entry in found {
-            b.record_use(entry.template, entry.chain, entry.index, &entry.address);
         }
     }) {
         Ok(()) => Ok(complete),
@@ -8909,7 +8998,7 @@ mod pq2_tests {
             guard(&w.net.history).insert(reserved.clone(), tip + 1);
             guard(&w.net.utxos).insert(reserved.clone(), vec![utxo('b', 0, 23_000, tip + 1)]);
             let view = view(&w);
-            assert!(view.complete && !view.e2pq2);
+            assert!(!view.complete && !view.e2pq2);
             assert_eq!(view.blocked, Some("legacy"));
             assert!(view.current_address.is_none());
             assert_eq!(view.templates[E4Hybrid3.name()].addresses[0].address, change);
@@ -8967,9 +9056,41 @@ mod pq2_tests {
             let overview = block(overview_of(&w.state)).unwrap();
             assert_eq!(overview.chain.unwrap().tip, H5 + 6);
             let view = overview.v2;
-            assert!(view.complete);
+            assert!(!view.complete);
             assert_eq!((view.template, view.blocked, view.e4_blocked), (Some("c0-pq2"), None, Some("waiting")));
             assert_eq!(view.current_address.as_deref(), Some(c0.address.as_str()));
+        }
+
+        #[test]
+        fn a_rollback_during_lookups_lowers_reserved_watermarks_when_the_book_is_free() {
+            let high = H5 + 20;
+            for (low, hold_lock) in [(H5 - 1, false), (H5 - 1, true), (high - 1, false)] {
+                let w = wallet("v2-late-rollback", words(0x56), true, m5_state(high, false, false));
+                let watched = receive(&w, false).unwrap();
+                let replacement = reserve(&w, E4Hybrid3, CHANGE_CHAIN, 0, Some(high));
+                reserve(&w, C0Pq2, RECEIVE_CHAIN, 0, Some(high));
+                let chain = w.net.state.clone();
+                after_coin_lookup(&w, watched.address, move |_| {
+                    *guard(&chain) = m5_state(low, false, false);
+                });
+
+                let held = hold_lock.then(|| w.state.v2_book_ops.try_lock().unwrap());
+                assert!(!view(&w).complete);
+                let tip = if hold_lock { high } else { low };
+                let saved = book(&w);
+                assert_eq!(saved.template(E4Hybrid3).chains[1].checked.get(&0), Some(&tip));
+                assert_eq!(saved.template(C0Pq2).chains[0].checked.get(&0), Some(&tip));
+                let requests = if hold_lock { vec![] } else { vec![high - HISTORY_OVERLAP; 4] };
+                assert_eq!(*guard(&w.net.history_from), requests);
+                drop(held);
+
+                if low < H5 && !hold_lock {
+                    *guard(&w.net.state) = m5_state(high - HISTORY_OVERLAP, false, false);
+                    guard(&w.net.history).insert(replacement, H5 + 8);
+                    view(&w);
+                    assert!(book(&w).template(E4Hybrid3).chains[1].used.contains(&0));
+                }
+            }
         }
 
         #[test]
@@ -9183,6 +9304,64 @@ mod pq2_tests {
             assert_eq!(v2_first_height(E4Hybrid3, &net), None);
         }
 
+        #[cfg(feature = "privnet")]
+        #[test]
+        fn recovery_and_reserved_checks_skip_e4_without_standing_rules() {
+            // Loading a network is process-wide. Run just this test with the private parameters.
+            const CHILD: &str = "ARK0_TEST_V2_WITHOUT_STANDING";
+            if std::env::var_os(CHILD).is_none() {
+                let mut nonce = [0; 8];
+                getrandom::fill(&mut nonce).unwrap();
+                let path = std::env::temp_dir().join(format!("pqw-v2-without-standing-{}.json", hex::encode(nonce)));
+                let config = json!({
+                    "api_bases": ["http://127.0.0.1:1", "http://127.0.0.1:2"],
+                    "signet_challenge": "51",
+                    "heights": {"p2mr": 1, "mldsa44": 2, "tripwire": 3, "slhdsa128s": 4, "p2mr_lattice_tripwire": 5},
+                    "lattice_tripwires": [format!("{}:0", "ab".repeat(32))],
+                    "v2_first_height": V2_FIRST_HEIGHT,
+                    "pqblock": {"height": 1_000_000, "key": null}
+                });
+                std::fs::write(&path, config.to_string()).unwrap();
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "app::pq2_tests::v2_tests::recovery_and_reserved_checks_skip_e4_without_standing_rules"])
+                    .env(CHILD, "1")
+                    .env(crate::net::privnet::CONFIG_ENV, &path)
+                    .status();
+                std::fs::remove_file(path).unwrap();
+                assert!(result.unwrap().success());
+                return;
+            }
+
+            let net = crate::net::load().unwrap();
+            assert!(net.standing.is_none());
+            let tip = H5 + 20;
+            let snapshot = |tip| crate::chain::tests::m5_state_with(tip, net);
+            let w = wallet("v2-without-standing", words(0x57), false, snapshot(tip));
+            let e4 = address(&w, E4Hybrid3, CHANGE_CHAIN, 0);
+            guard(&w.net.history).insert(e4.clone(), tip);
+            guard(&w.net.utxos).insert(e4.clone(), vec![utxo('a', 0, 8_000, tip)]);
+
+            let scanned = block(scan_v2(&w.state, false)).unwrap();
+            assert_eq!(scanned.found, 0);
+            assert_eq!(scanned.templates[E4Hybrid3.name()].scanned_height, [tip; 2]);
+            assert_eq!(*guard(&w.net.history_from), vec![V2_FIRST_HEIGHT; 4]);
+            assert_eq!(guard(&w.net.asked).len(), 4 * GAP_LIMIT as usize);
+            assert!(!guard(&w.net.asked).contains(&e4));
+            let before = book(&w).template(E4Hybrid3).clone();
+            for c in &before.chains {
+                assert_eq!(c.checked.len(), GAP_LIMIT as usize);
+                assert!(c.checked.values().all(|h| *h == tip));
+            }
+
+            *guard(&w.net.state) = snapshot(tip + 1);
+            guard(&w.net.history_from).clear();
+            guard(&w.net.asked).clear();
+            assert!(view(&w).complete);
+            assert_eq!(*guard(&w.net.history_from), vec![tip - HISTORY_OVERLAP; 4]);
+            assert!(!guard(&w.net.asked).contains(&e4));
+            assert_eq!(book(&w).template(E4Hybrid3), &before);
+        }
+
         #[test]
         fn recovery_finds_uses_in_later_batches_and_a_wider_scan_looks_past_them() {
             let tip = V2_FIRST_HEIGHT + 40;
@@ -9252,6 +9431,55 @@ mod pq2_tests {
         }
 
         #[test]
+        fn recovery_keeps_the_requirement_after_an_empty_disputed_coin_reply() {
+            let tip = V2_FIRST_HEIGHT + 20;
+            let w = wallet("v2-recovery-disputed-coins", words(0x58), false, m4_state(tip, false));
+            let disputed = address(&w, C0Pq2, RECEIVE_CHAIN, 0);
+            let paid = address(&w, C0Pq2, RECEIVE_CHAIN, 1);
+            let coin = utxo('b', 0, 6_000, tip);
+            guard(&w.net.utxos).extend([
+                (disputed.clone(), vec![utxo('a', 0, 3_000, tip)]),
+                (paid.clone(), vec![coin.clone()]),
+            ]);
+            *guard(&w.net.utxos_b) = Some(HashMap::from([
+                (disputed, vec![utxo('a', 0, 4_000, tip)]),
+                (paid, vec![coin]),
+            ]));
+
+            let result = block(scan_v2(&w.state, false)).unwrap();
+            let saved = book(&w);
+            let c = &saved.template(C0Pq2).chains[0];
+            assert_eq!(result.found, 1);
+            assert!(!c.used.contains(&0) && c.used.contains(&1));
+            assert_eq!(c.checked.get(&0), Some(&tip));
+            assert!(saved.scan_needed);
+            assert_eq!(result.templates[C0Pq2.name()].scanned_height, [0, tip]);
+        }
+
+        #[test]
+        fn recovery_counts_saved_uses_despite_incomplete_or_disputed_coin_replies() {
+            let tip = V2_FIRST_HEIGHT + 20;
+            let w = wallet("v2-recovery-saved-uses", words(0x59), false, m4_state(tip, false));
+            let paid = address(&w, C0Pq2, RECEIVE_CHAIN, 0);
+            edit(&w, |b| assert!(b.template_mut(C0Pq2).chains[0].mark_used(0, &paid)));
+            guard(&w.net.incoming).insert(paid.clone(), vec![json!({})]);
+
+            for disputed in [false, true] {
+                if disputed {
+                    guard(&w.net.incoming).remove(&paid);
+                    guard(&w.net.utxos).insert(paid.clone(), vec![utxo('a', 0, 3_000, tip)]);
+                    *guard(&w.net.utxos_b) = Some(HashMap::from([(paid.clone(), vec![utxo('a', 0, 4_000, tip)])]));
+                }
+                let result = block(scan_v2(&w.state, false)).unwrap();
+                let saved = book(&w);
+                assert_eq!(result.found, 0);
+                assert!(saved.template(C0Pq2).chains[0].used.contains(&0));
+                assert!(!saved.scan_needed, "disputed: {disputed}");
+                assert_eq!(result.templates[C0Pq2.name()].scanned_height, [tip; 2]);
+            }
+        }
+
+        #[test]
         fn a_new_scan_requirement_survives_recovery_and_the_pq2_lock_stays_free() {
             let w = wallet("v2-revision", words(0x45), false, m4_state(V2_FIRST_HEIGHT - 1, false));
             *guard(&w.state.after_network_answer) = Some(Box::new(|state: &AppState| {
@@ -9303,7 +9531,7 @@ mod pq2_tests {
             let e4 = reserve(&w, E4Hybrid3, RECEIVE_CHAIN, 0, Some(H5 + 10));
             guard(&w.net.history).insert(e4, H5);
             guard(&w.net.history_tips).extend([H5 + 1; 4]);
-            assert!(view(&w).complete);
+            assert!(!view(&w).complete);
             assert_eq!(*guard(&w.net.history_from), vec![H5 + 4, H5 + 4, H5, H5]);
             assert!(book(&w).template(E4Hybrid3).chains[0].used.contains(&0));
         }
@@ -9328,7 +9556,7 @@ mod pq2_tests {
                 let c = &saved.template(E4Hybrid3).chains[0];
                 assert!(c.used.contains(&0), "retry tip: {retry_tip:?}");
                 let covered = retry_tip.filter(|tip| *tip >= H5);
-                assert_eq!(checked.complete, covered.is_some());
+                assert!(!checked.complete, "retry tip: {retry_tip:?}");
                 assert_eq!(c.checked.get(&1).copied(), Some(covered.unwrap_or(H5 + 10)));
             }
         }
@@ -9345,7 +9573,7 @@ mod pq2_tests {
 
             *guard(&w.net.state) = m5_state(previous - HISTORY_OVERLAP, false, false);
             guard(&w.net.history).insert(paid, tip + 1);
-            assert!(view(&w).complete);
+            assert!(!view(&w).complete);
             assert_eq!(*guard(&w.net.history_from), vec![tip - HISTORY_OVERLAP; 2]);
             assert!(book(&w).template(E4Hybrid3).chains[0].used.contains(&0));
         }
@@ -9367,6 +9595,51 @@ mod pq2_tests {
             assert!(retried.complete);
             assert_eq!(retried.current_address.as_deref(), Some(unused.address.as_str()));
             assert!(book(&w).template(E4Hybrid3).chains[0].used.contains(&paid.index));
+        }
+
+        #[test]
+        fn the_overview_retries_an_unsaved_use_before_looking_up_an_empty_address() {
+            let secret = words(0x5a);
+            let w = wallet("v2-retry-use-after-payment-disappears", secret.clone(), true, m5_state(H5 + 6, false, false));
+            let unused = receive(&w, false).unwrap();
+            let paid = receive(&w, false).unwrap();
+            let incoming = json!({"txid": "a".repeat(64), "vout": 0, "sats": 7_000});
+            guard(&w.net.incoming).insert(paid.address.clone(), vec![incoming.clone()]);
+            w.state.fail_v2_book_writes.store(2, Ordering::SeqCst);
+
+            let missed = view(&w);
+            assert!(!missed.complete);
+            assert_eq!(missed.current_address.as_deref(), Some(unused.address.as_str()));
+            guard(&w.net.incoming).remove(&paid.address);
+
+            let still_unsaved = view(&w);
+            assert!(!still_unsaved.complete);
+            assert_eq!(still_unsaved.current_address.as_deref(), Some(unused.address.as_str()));
+            assert!(!book(&w).template(E4Hybrid3).chains[0].used.contains(&paid.index));
+
+            guard(&w.net.asked).clear();
+            let index = paid.index;
+            after_coin_lookup(&w, unused.address.clone(), move |state| {
+                let used = state.edit_v2_book_of(&state.v2_bound().unwrap(), |b| {
+                    b.template(E4Hybrid3).chains[0].used.contains(&index)
+                }).unwrap();
+                assert!(used);
+            });
+            let saved = view(&w);
+            assert!(saved.complete);
+            assert_eq!(saved.current_address.as_deref(), Some(unused.address.as_str()));
+            assert!(saved.templates[E4Hybrid3.name()].addresses.is_empty());
+            assert!(book(&w).template(E4Hybrid3).chains[0].used.contains(&paid.index));
+
+            guard(&w.net.incoming).insert(unused.address.clone(), vec![incoming]);
+            w.state.fail_v2_book_writes.store(1, Ordering::SeqCst);
+            assert!(view(&w).current_address.is_none());
+            guard(&w.net.incoming).clear();
+            w.state.open_session(&secret, w.state.generation(), false).unwrap();
+            let reopened = view(&w);
+            assert!(reopened.complete);
+            assert_eq!(reopened.current_address.as_deref(), Some(unused.address.as_str()));
+            assert!(!book(&w).template(E4Hybrid3).chains[0].used.contains(&unused.index));
         }
 
         #[test]
@@ -9416,6 +9689,19 @@ mod pq2_tests {
         }
 
         #[test]
+        fn a_confirmed_e2_coin_is_pending_when_the_lattice_height_is_unknown() {
+            let w = wallet("v2-e2-unknown-lattice-height", words(0x5b), true, m3_state(H4T + MARGIN, false));
+            let e2 = address(&w, E2Pq2, RECEIVE_CHAIN, 0);
+            edit(&w, |b| assert!(b.template_mut(E2Pq2).chains[0].issue(0, &e2)));
+            guard(&w.net.utxos).insert(e2, vec![utxo('a', 0, 6_000, H4T)]);
+
+            let overview = block(overview_of(&w.state)).unwrap();
+            assert_eq!(overview.chain.unwrap().lattice_height, None);
+            let coin = &overview.v2.templates[E2Pq2.name()].addresses[0].coins[0];
+            assert_eq!((coin.height, coin.status), (Some(H4T), Pq2Status::Pending));
+        }
+
+        #[test]
         fn a_confirmed_outpoint_from_one_source_is_not_also_incoming() {
             let w = wallet("v2-no-duplicate-incoming", words(0x53), true, m5_state(H5 + 6, false, false));
             let address = receive(&w, false).unwrap().address;
@@ -9457,8 +9743,32 @@ mod pq2_tests {
             assert!(!first.complete);
 
             let next = view(&w);
-            assert!(next.complete);
+            assert!(!next.complete);
+            assert_eq!(next.templates[E4Hybrid3.name()].progress.issued, [1, GAP_LIMIT + 1]);
             assert_eq!(next.templates[E4Hybrid3.name()].spendable, 6_000);
+
+            let third = view(&w);
+            assert!(third.complete);
+            assert_eq!(third.templates[E4Hybrid3.name()].spendable, 6_000);
+        }
+
+        #[test]
+        fn the_overview_is_incomplete_until_it_checks_newly_reserved_indices() {
+            let tip = H5 + 20;
+            let w = wallet("v2-overview-reserved-range-grows", words(0x5c), true, m5_state(tip, false, false));
+            let paid = reserve(&w, E4Hybrid3, RECEIVE_CHAIN, 0, None);
+            guard(&w.net.history).insert(paid.clone(), tip);
+            guard(&w.net.utxos).insert(paid, vec![utxo('a', 0, 6_000, tip)]);
+
+            let first = view(&w);
+            let e4 = &first.templates[E4Hybrid3.name()];
+            assert_eq!(e4.spendable, 6_000);
+            assert_eq!(e4.progress.issued, [GAP_LIMIT + 1, 0]);
+            assert!(!first.complete);
+            assert!(!book(&w).template(E4Hybrid3).chains[0].checked.contains_key(&1));
+
+            assert!(view(&w).complete);
+            assert_eq!(book(&w).template(E4Hybrid3).chains[0].checked.get(&1), Some(&tip));
         }
 
         #[test]
