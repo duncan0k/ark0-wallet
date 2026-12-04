@@ -5,10 +5,12 @@
 //! when the user confirms it in a dialog of the system (confirm.rs), after checking the coins are still
 //! there. Secrets live in `Session` while the wallet is unlocked and are wiped when it locks (by hand, or
 //! after the idle time).
-use crate::api::{ApiError, BroadcastResult, CheckResult, Coin, Coins, TxStatus};
+use crate::api::{ApiError, BroadcastResult, CheckResult, Coin, Coins, History, TxStatus};
+use crate::book_v2::{Book as V2Book, TemplateBook, TEMPLATES as V2_TEMPLATES};
 use crate::chain::{Chain, ChainProblem, Pq2Status};
 use crate::keys::{looks_like_backup_code, word_list, KeyError, Keys, Secret, CHANGE_CHAIN, RECEIVE_CHAIN};
-use crate::p2mr::{parse_destination, Destination, DestinationError, Kind, Path, Template, MLDSA44_SIGNATURE_CHUNKS, SLHDSA128S_SIGNATURE_CHUNKS};
+use crate::keys_v2::{self, Roots, Template as V2Template};
+use crate::p2mr::{parse_destination, Destination, DestinationError, Kind, Path, Template, V2Tree, MLDSA44_SIGNATURE_CHUNKS, SLHDSA128S_SIGNATURE_CHUNKS};
 use crate::pq2::{Book, Version, GAP_LIMIT, WIDER_SCAN};
 use crate::proof::REQUIRED_BLOCKS;
 use crate::sources::{Flags, Sources, StateError};
@@ -66,6 +68,11 @@ impl From<KeyError> for Failure {
         code_of(&e)
     }
 }
+impl From<keys_v2::Error> for Failure {
+    fn from(_: keys_v2::Error) -> Failure {
+        Failure::new("v2_derivation_failed")
+    }
+}
 impl From<ApiError> for Failure {
     fn from(e: ApiError) -> Self {
         code_of(&e)
@@ -113,13 +120,20 @@ struct Bound {
     generation: u64,
 }
 
-/// What a refresh works for, taken in one section of the session: the three fixed templates, the pq2
-/// wallet (None without pq2) and the session generation. A refresh checks it again after every wait on the
-/// network and before it returns (`AppState::current`).
+/// Version 2 also has a book for wallets opened from backup codes.
+#[derive(Clone)]
+struct V2Bound {
+    wallet: String,
+    generation: u64,
+    legacy: bool,
+}
+
+/// The fixed templates and both book identities, taken together while the session is open.
 #[derive(Clone)]
 struct Snapshot {
     templates: (Template, Template, Template),
     bound: Option<Bound>,
+    v2: V2Bound,
     generation: u64,
 }
 
@@ -134,10 +148,15 @@ struct Session {
     pq2_wallet: Option<String>,
     /// pq2 templates derived so far, by chain and index (public data only).
     pq2: HashMap<(u32, u32), Template>,
+    /// Wiped on drop with the rest of the session's secrets.
+    v2_roots: Roots,
+    v2_wallet: String,
+    /// Version 2 trees by template name, chain and index (public data only).
+    v2: HashMap<(&'static str, u32, u32), V2Tree>,
 }
 
 impl Session {
-    fn new(secret: &Secret) -> Result<Session, KeyError> {
+    fn new(secret: &Secret) -> Res<Session> {
         let keys = Keys::from_secret(secret)?;
         let mut pq2 = HashMap::new();
         let pq2_wallet = if keys.has_pq2() {
@@ -148,6 +167,12 @@ impl Session {
         } else {
             None
         };
+        let net = crate::keys::network_id(crate::net::network().challenge);
+        let v2_roots = Roots::from_secret(secret, &net)?;
+        let first = V2Template::C0Pq2;
+        let tree = keys_v2::tree(&v2_roots, keys_v2::Position::new(first, i64::from(RECEIVE_CHAIN), 0)?)?;
+        let v2_wallet = tree.address.clone();
+        let v2 = HashMap::from([((first.name(), RECEIVE_CHAIN, 0), tree)]);
         Ok(Session {
             legacy: secret.is_legacy(),
             schnorr: keys.template(Kind::Schnorr),
@@ -156,7 +181,21 @@ impl Session {
             keys,
             pq2_wallet,
             pq2,
+            v2_roots,
+            v2_wallet,
+            v2,
         })
+    }
+
+    fn v2_tree(&mut self, template: V2Template, chain: u32, index: u32) -> Res<V2Tree> {
+        let key = (template.name(), chain, index);
+        if let Some(tree) = self.v2.get(&key) {
+            return Ok(tree.clone());
+        }
+        let pos = keys_v2::Position::new(template, i64::from(chain), i64::from(index))?;
+        let tree = keys_v2::tree(&self.v2_roots, pos)?;
+        self.v2.insert(key, tree.clone());
+        Ok(tree)
     }
 
     /// The pq2 output at this chain and index, derived once per session.
@@ -291,6 +330,8 @@ pub struct AppState {
     sent_ops: Mutex<()>,
     /// Held while the pq2 book is read, changed and saved (`edit_book`).
     pq2_ops: Mutex<()>,
+    /// Held while the version 2 book is read, changed and saved.
+    v2_file_ops: Mutex<()>,
     /// Held while a payment is committed: the final check of a rebuild's lineage, its joining the lineage,
     /// the change address handed out and the record made as submitting, all in one section.
     commit_ops: Mutex<()>,
@@ -299,6 +340,11 @@ pub struct AppState {
     /// change address when a payment is committed. A history check that finds another operation running
     /// (a scan among them) is skipped; the next refresh makes it.
     book_ops: tokio::sync::Mutex<()>,
+    /// One scan, history check, address request or option change at a time on the version 2 book.
+    v2_book_ops: tokio::sync::Mutex<()>,
+    /// Tests: this many next saves of the version 2 book fail.
+    #[cfg(test)]
+    fail_v2_book_writes: AtomicUsize,
     /// Tests: this many next saves of the pq2 book fail.
     #[cfg(test)]
     fail_book_writes: AtomicUsize,
@@ -329,6 +375,8 @@ pub struct AppState {
     /// Counts locks. Work that began before a lock (an unlock's key derivation, a send waiting on the
     /// network or the user) neither opens a session nor signs after it.
     generation: AtomicU64,
+    /// Version 2 work also stops when an already open wallet is opened again.
+    v2_generation: AtomicU64,
     /// Wakes every sensitive command waiting for a system dialog when the wallet locks.
     locked: watch::Sender<()>,
     /// Kept open until shutdown; the lock file itself is never removed or replaced.
@@ -350,8 +398,12 @@ impl AppState {
             vault_ops: Mutex::new(()),
             sent_ops: Mutex::new(()),
             pq2_ops: Mutex::new(()),
+            v2_file_ops: Mutex::new(()),
             commit_ops: Mutex::new(()),
             book_ops: tokio::sync::Mutex::const_new(()),
+            v2_book_ops: tokio::sync::Mutex::const_new(()),
+            #[cfg(test)]
+            fail_v2_book_writes: AtomicUsize::new(0),
             #[cfg(test)]
             fail_book_writes: AtomicUsize::new(0),
             #[cfg(test)]
@@ -369,6 +421,7 @@ impl AppState {
             sent_lookups: Mutex::new(HashSet::new()),
             seen_coins: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
+            v2_generation: AtomicU64::new(0),
             locked: watch::channel(()).0,
             _wallet_lock: wallet_lock,
         };
@@ -392,6 +445,10 @@ impl AppState {
 
     fn pq2_path(&self) -> PathBuf {
         self.dir.join("pq2.json")
+    }
+
+    fn v2_book_path(&self) -> PathBuf {
+        self.dir.join("book-v2.json")
     }
 
     fn touch(&self) {
@@ -465,6 +522,14 @@ impl AppState {
         }
         first_write()?;
         let mut current = guard(&self.session);
+        // The book is ready before work on the new session can start. As with pq2, a disk failure
+        // leaves the wallet open, with this book unavailable.
+        let _ = self.edit_v2_book_raw(|book| {
+            if book.as_ref().is_none_or(|b| b.wallet != session.v2_wallet || !b.valid()) {
+                *book = Some(V2Book::new(&session.v2_wallet, made_here));
+            }
+        });
+        self.v2_generation.fetch_add(1, Ordering::SeqCst);
         *current = Some(session);
         drop(current);
         self.touch();
@@ -520,6 +585,84 @@ impl AppState {
         Ok(result)
     }
 
+    /// An I/O error leaves the file alone. Invalid JSON can be replaced only when the wallet opens.
+    fn edit_v2_book_raw<R>(&self, change: impl FnOnce(&mut Option<V2Book>) -> R) -> Res<R> {
+        let _one_at_a_time = guard(&self.v2_file_ops);
+        let path = self.v2_book_path();
+        let mut book: Option<V2Book> = match store::read_capped(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(Failure::new("v2_book_unavailable")),
+        };
+        let before = book.clone();
+        let result = change(&mut book);
+        if book == before {
+            return Ok(result);
+        }
+        if let Some(b) = &book {
+            if !b.valid() {
+                return Err(Failure::new("v2_book_unavailable"));
+            }
+            #[cfg(test)]
+            if self.fail_v2_book_writes.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return Err(Failure::new("v2_book_write_failed"));
+            }
+            store::save_readable(&path, b).map_err(|e| {
+                Failure::new(if e.kind() == std::io::ErrorKind::FileTooLarge { "v2_book_full" } else { "v2_book_write_failed" })
+            })?;
+        }
+        Ok(result)
+    }
+
+    /// Hold the session through the save, so a lock or reopen cannot fall between its check and the write.
+    fn edit_v2_book_of<R>(&self, bound: &V2Bound, change: impl FnOnce(&mut V2Book) -> R) -> Res<R> {
+        let session = guard(&self.session);
+        self.check_v2_session(session.as_ref(), bound)?;
+        self.edit_v2_book_raw(|book| match book {
+            Some(b) if b.wallet == bound.wallet && b.valid() => Ok(change(b)),
+            _ => Err(Failure::new("v2_book_unavailable")),
+        })?
+    }
+
+    fn check_v2_session(&self, session: Option<&Session>, bound: &V2Bound) -> Res<()> {
+        if self.v2_generation.load(Ordering::SeqCst) != bound.generation
+            || !session.is_some_and(|s| s.v2_wallet == bound.wallet)
+        {
+            return Err(Failure::new("locked"));
+        }
+        Ok(())
+    }
+
+    fn still_v2_open(&self, bound: &V2Bound) -> Res<()> {
+        self.check_v2_session(guard(&self.session).as_ref(), bound)
+    }
+
+    fn answered_v2(&self, bound: &V2Bound) -> Res<()> {
+        #[cfg(test)]
+        self.run_after_network_answer();
+        self.still_v2_open(bound)
+    }
+
+    fn v2_tree_of(&self, bound: &V2Bound, template: V2Template, chain: u32, index: u32) -> Res<V2Tree> {
+        let mut session = guard(&self.session);
+        self.check_v2_session(session.as_ref(), bound)?;
+        session.as_mut().expect("checked open session").v2_tree(template, chain, index)
+    }
+
+    /// Called with the session held, so the generation and wallet name come from the same session.
+    fn bind_v2(&self, session: &Session) -> V2Bound {
+        V2Bound {
+            wallet: session.v2_wallet.clone(),
+            generation: self.v2_generation.load(Ordering::SeqCst),
+            legacy: session.legacy,
+        }
+    }
+
+    fn v2_bound(&self) -> Res<V2Bound> {
+        let session = guard(&self.session);
+        Ok(self.bind_v2(session.as_ref().ok_or_else(|| Failure::new("locked"))?))
+    }
+
     /// The unlocked wallet's pq2 book, changed under its lock; `pq2_unavailable` for a wallet without pq2.
     fn edit_book<R>(&self, change: impl FnOnce(&mut Book) -> R) -> Res<R> {
         let wallet = guard(&self.session).as_ref().ok_or_else(|| Failure::new("locked"))?.pq2_wallet.clone();
@@ -564,14 +707,17 @@ impl AppState {
     /// session.
     fn answered(&self, bound: &Bound) -> Res<()> {
         #[cfg(test)]
-        {
-            let hook = guard(&self.after_network_answer).take();
-            if let Some(mut hook) = hook {
-                hook(self);
-                *guard(&self.after_network_answer) = Some(hook);
-            }
-        }
+        self.run_after_network_answer();
         self.still_open(&bound.wallet, bound.generation)
+    }
+
+    #[cfg(test)]
+    fn run_after_network_answer(&self) {
+        let hook = guard(&self.after_network_answer).take();
+        if let Some(mut hook) = hook {
+            hook(self);
+            *guard(&self.after_network_answer) = Some(hook);
+        }
     }
 
     fn book(&self) -> Res<Book> {
@@ -587,6 +733,7 @@ impl AppState {
         Ok(Snapshot {
             templates: (s.schnorr.clone(), s.mldsa44.clone(), s.mixed.clone()),
             bound: s.pq2_wallet.clone().map(|wallet| Bound { wallet, generation }),
+            v2: self.bind_v2(s),
             generation,
         })
     }
@@ -595,13 +742,7 @@ impl AppState {
     /// on the network, and before a refresh returns or keeps anything.
     fn current(&self, snapshot: &Snapshot) -> Res<()> {
         #[cfg(test)]
-        {
-            let hook = guard(&self.after_network_answer).take();
-            if let Some(mut hook) = hook {
-                hook(self);
-                *guard(&self.after_network_answer) = Some(hook);
-            }
-        }
+        self.run_after_network_answer();
         self.still_current(snapshot)
     }
 
@@ -1035,7 +1176,8 @@ fn remove_orphaned_record(state: &AppState) -> Res<()> {
     }
     let _sent = guard(&state.sent_ops);
     let _pq2 = guard(&state.pq2_ops);
-    for path in [state.sent_path(), state.pq2_path()] {
+    let _v2 = guard(&state.v2_file_ops);
+    for path in [state.sent_path(), state.pq2_path(), state.v2_book_path()] {
         if let Err(error) = std::fs::remove_file(path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 return Err(Failure::new("io"));
@@ -1049,7 +1191,8 @@ fn remove_orphaned_record(state: &AppState) -> Res<()> {
 fn remove_wallet_files(state: &AppState) -> Res<()> {
     let _sent = guard(&state.sent_ops);
     let _pq2 = guard(&state.pq2_ops);
-    for path in [state.vault_path(), state.sent_path(), state.pq2_path()] {
+    let _v2 = guard(&state.v2_file_ops);
+    for path in [state.vault_path(), state.sent_path(), state.pq2_path(), state.v2_book_path()] {
         if let Err(error) = std::fs::remove_file(path) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 return Err(Failure::new("io"));
@@ -1137,12 +1280,63 @@ pub struct Pq2View {
     issued: [u32; 2],
 }
 
+#[derive(Debug, Default, Serialize)]
+struct V2ScanProgress {
+    scanned: [u32; 2],
+    issued: [u32; 2],
+    scanned_height: [u32; 2],
+}
+
+impl From<&TemplateBook> for V2ScanProgress {
+    fn from(book: &TemplateBook) -> Self {
+        Self {
+            scanned: [book.chains[0].scanned, book.chains[1].scanned],
+            issued: [book.chains[0].issued, book.chains[1].issued],
+            scanned_height: book.scanned_height,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct V2AddressView {
+    chain: u32,
+    index: u32,
+    address: String,
+    spendable: u64,
+    pending: u64,
+    incoming: u64,
+    coins: Vec<Pq2CoinView>,
+    complete: bool,
+}
+
+#[derive(Default, Serialize)]
+struct V2TemplateView {
+    addresses: Vec<V2AddressView>,
+    spendable: u64,
+    pending: u64,
+    incoming: u64,
+    #[serde(flatten)]
+    progress: V2ScanProgress,
+}
+
+#[derive(Serialize)]
+struct V2View {
+    template: Option<&'static str>,
+    current_address: Option<String>,
+    blocked: Option<&'static str>,
+    e4_blocked: Option<&'static str>,
+    e2pq2: bool,
+    templates: BTreeMap<&'static str, V2TemplateView>,
+    complete: bool,
+}
+
 #[derive(Serialize)]
 pub struct Overview {
     chain: Option<Chain>,
     problem: Option<String>,
     accounts: Vec<AccountView>,
     pq2: Option<Pq2View>,
+    v2: V2View,
     fetched: u64,
 }
 
@@ -1321,6 +1515,132 @@ async fn pq2_overview(state: &AppState, bound: Option<&Bound>, chain: &Chain, so
     Ok(Some(view))
 }
 
+async fn v2_watched_address(
+    state: &AppState,
+    bound: &V2Bound,
+    chain: &Chain,
+    template: V2Template,
+    c: u32,
+    index: u32,
+    address: &str,
+) -> Res<V2AddressView> {
+    if state.v2_tree_of(bound, template, c, index)?.address != address {
+        return Err(Failure::new("v2_book_unavailable"));
+    }
+    let answer = v2_coins(state, bound, address).await?;
+    let coins = answer.value?;
+    let mut complete = coins.incoming_complete && !coins.truncated && !answer.flags.disagree;
+    if anything_paid(&coins) {
+        match state.edit_v2_book_of(bound, |b| b.record_use(template, c, index, address)) {
+            Ok(_) => {}
+            Err(f) if f.code == "locked" => return Err(f),
+            Err(_) => complete = false,
+        }
+    }
+    let mut list = Vec::new();
+    for (coin, spending) in coins.spendable.iter().map(|c| (c, false)).chain(coins.pending.iter().map(|c| (c, true))) {
+        let status = match template {
+            V2Template::C0Pq2 => Pq2Status::Protected,
+            V2Template::E4Hybrid3 => chain.e4_status(Some(coin.height)).unwrap_or(Pq2Status::Pending),
+            V2Template::E2Pq2 => chain.pq2_status(Some(coin.height)).unwrap_or(Pq2Status::Pending),
+        };
+        list.push(Pq2CoinView { txid: coin.txid.clone(), vout: coin.vout, sats: coin.sats, height: Some(coin.height), status, spending });
+    }
+    for i in &coins.incoming {
+        list.push(Pq2CoinView { txid: i.txid.clone(), vout: i.vout, sats: i.sats, height: None, status: Pq2Status::Pending, spending: false });
+    }
+    Ok(V2AddressView {
+        chain: c,
+        index,
+        address: address.to_string(),
+        spendable: coins.spendable.iter().map(|c| c.sats).sum(),
+        pending: coins.pending.iter().map(|c| c.sats).sum(),
+        incoming: coins.incoming.iter().map(|i| i.sats).sum(),
+        coins: list,
+        complete,
+    })
+}
+
+fn v2_current_address(state: &AppState, bound: &V2Bound, book: &V2Book, template: V2Template) -> Res<Option<String>> {
+    let c = &book.template(template).chains[RECEIVE_CHAIN as usize];
+    let Some(&index) = c.handed_out.iter().rev().find(|i| !c.used.contains(*i)) else { return Ok(None) };
+    let address = state.v2_tree_of(bound, template, RECEIVE_CHAIN, index)?.address;
+    if c.addresses.get(&index) != Some(&address) {
+        return Err(Failure::new("v2_book_unavailable"));
+    }
+    Ok(Some(address))
+}
+
+/// Both default templates and the optional template keep their watched addresses after a gate or
+/// option changes. Only the current receiving address follows the default gate.
+async fn v2_overview(state: &AppState, bound: &V2Bound, chain: Option<&Chain>) -> Res<V2View> {
+    let template = chain.and_then(v2_default_template);
+    let read_book = || match state.edit_v2_book_of(bound, |b| b.clone()) {
+        Ok(book) => Ok(Some(book)),
+        Err(f) if f.code == "v2_book_unavailable" => Ok(None),
+        Err(f) => Err(f),
+    };
+    let mut complete = match chain {
+        Some(chain) => check_v2_reserved(state, bound, chain.tip).await?,
+        None => false,
+    };
+    let mut book = read_book()?;
+    let mut templates: BTreeMap<_, V2TemplateView> = V2_TEMPLATES.into_iter().map(|t| (t.name(), V2TemplateView::default())).collect();
+    if let (Some(chain), Some(initial)) = (chain, &book) {
+        for t in V2_TEMPLATES {
+            let view = templates.get_mut(t.name()).expect("the view has all three templates");
+            for (c, chain_book) in initial.template(t).chains.iter().enumerate() {
+                for index in chain_book.watched() {
+                    let Some(address) = chain_book.addresses.get(&index) else {
+                        complete = false;
+                        continue;
+                    };
+                    match v2_watched_address(state, bound, chain, t, c as u32, index, address).await {
+                        Ok(address) => {
+                            complete &= address.complete;
+                            view.spendable += address.spendable;
+                            view.pending += address.pending;
+                            view.incoming += address.incoming;
+                            if !address.coins.is_empty() {
+                                view.addresses.push(address);
+                            }
+                        }
+                        Err(f) if f.code == "locked" => return Err(f),
+                        Err(_) => complete = false,
+                    }
+                }
+            }
+        }
+        // The lookups can have used up the previous current address or extended the issued range.
+        book = read_book()?;
+    }
+    let mut current_address = None;
+    if let Some(book) = &book {
+        for t in V2_TEMPLATES {
+            templates.get_mut(t.name()).expect("the view has all three templates").progress = book.template(t).into();
+        }
+        if let Some(t) = template.filter(|_| !bound.legacy) {
+            match v2_current_address(state, bound, book, t) {
+                Ok(address) => current_address = address,
+                Err(f) if f.code == "locked" => return Err(f),
+                Err(_) => complete = false,
+            }
+        }
+    } else {
+        complete = false;
+    }
+    state.still_v2_open(bound)?;
+    Ok(V2View {
+        template: template.map(V2Template::name),
+        current_address,
+        blocked: v2_receiving_blocked(bound.legacy, template, book.as_ref()),
+        e4_blocked: v2_e4_blocked(chain, template),
+        e2pq2: book.is_some_and(|b| b.e2pq2),
+        templates,
+        complete,
+    })
+}
+
 #[tauri::command]
 pub async fn overview(state: State<'_, AppState>) -> Res<Overview> {
     overview_of(&state).await
@@ -1335,7 +1655,10 @@ async fn overview_of(state: &AppState) -> Res<Overview> {
     state.current(&snapshot)?;
     let chain = match chain {
         Ok(c) => c,
-        Err(f) => return Ok(Overview { chain: None, problem: Some(f.code), accounts: vec![], pq2: None, fetched: now() }),
+        Err(f) => {
+            let v2 = v2_overview(state, &snapshot.v2, None).await?;
+            return Ok(Overview { chain: None, problem: Some(f.code), accounts: vec![], pq2: None, v2, fetched: now() });
+        }
     };
     let mut accounts = Vec::new();
     for t in [schnorr, mldsa44, mixed] {
@@ -1365,9 +1688,11 @@ async fn overview_of(state: &AppState) -> Res<Overview> {
         });
     }
     let pq2 = pq2_overview(state, snapshot.bound.as_ref(), &chain, &sources, &mut flags).await?;
+    let v2 = v2_overview(state, &snapshot.v2, Some(&chain)).await?;
     // Nothing of a wallet that was locked or replaced meanwhile is shown.
     state.current(&snapshot)?;
-    Ok(Overview { chain: Some(chain), problem: None, accounts, pq2, fetched: now() })
+    state.still_v2_open(&snapshot.v2)?;
+    Ok(Overview { chain: Some(chain), problem: None, accounts, pq2, v2, fetched: now() })
 }
 
 #[derive(Debug, Serialize)]
@@ -1376,14 +1701,17 @@ pub struct NewAddress {
     index: u32,
 }
 
-/// Hands out the next pq2 receiving address: a fresh index, recorded as issued before it is shown, so that
-/// it is never handed out again. Only while pq2 may be used, after a restored wallet's scan, and below the
-/// gap limit.
+/// The version 1 receiving command is retired.
 #[tauri::command]
-pub async fn pq2_new_address(state: State<'_, AppState>) -> Res<NewAddress> {
-    new_pq2_address(&state).await
+pub async fn pq2_new_address(_state: State<'_, AppState>) -> Res<NewAddress> {
+    retired_pq2_new_address()
 }
 
+fn retired_pq2_new_address() -> Res<NewAddress> {
+    Err(Failure::new("pq2_retired"))
+}
+
+#[cfg(test)]
 async fn new_pq2_address(state: &AppState) -> Res<NewAddress> {
     state.touch();
     // The wallet this command is for is the one open when it was called: still that one once the book is
@@ -1416,6 +1744,140 @@ async fn new_pq2_address(state: &AppState) -> Res<NewAddress> {
         return Err(Failure::new("pq2_gap_limit"));
     }
     Ok(NewAddress { address: template.address, index })
+}
+
+fn v2_default_template(chain: &Chain) -> Option<V2Template> {
+    let name = chain.v2_template()?;
+    V2_TEMPLATES.into_iter().find(|t| t.name() == name)
+}
+
+fn v2_address_failure(reason: &str) -> Failure {
+    Failure::new(&format!("v2_{reason}"))
+}
+
+fn v2_receiving_index(book: &V2Book, template: V2Template) -> Result<u32, &'static str> {
+    if book.scan_needed {
+        return Err("scan_needed");
+    }
+    book.template(template).chains[RECEIVE_CHAIN as usize].next().ok_or("gap_limit")
+}
+
+fn v2_receiving_blocked(legacy: bool, template: Option<V2Template>, book: Option<&V2Book>) -> Option<&'static str> {
+    if legacy {
+        return Some("legacy");
+    }
+    let Some(template) = template else { return Some("waiting") };
+    let Some(book) = book else { return Some("book_unavailable") };
+    v2_receiving_index(book, template).err()
+}
+
+fn v2_e2_blocked(chain: &Chain, book: &V2Book) -> Option<&'static str> {
+    if !book.e2pq2 {
+        return Some("e2pq2_off");
+    }
+    if chain.pq2_allowed {
+        return None;
+    }
+    if chain.source_not_upgraded {
+        return Some("source_not_upgraded");
+    }
+    if chain.mldsa_disabled.is_none() && chain.lattice_tip.is_none()
+        && chain.lattice_height.is_some_and(|h| chain.tip >= h.saturating_add(crate::chain::MARGIN))
+    {
+        return Some("unknown_state");
+    }
+    Some("waiting")
+}
+
+fn v2_e4_blocked(chain: Option<&Chain>, template: Option<V2Template>) -> Option<&'static str> {
+    if template == Some(V2Template::E4Hybrid3) {
+        return None;
+    }
+    let Some(chain) = chain else {
+        return Some(if crate::net::network().standing.is_some() { "waiting" } else { "not_listed" });
+    };
+    if chain.m5_not_upgraded {
+        return Some("source_not_upgraded");
+    }
+    if chain.one_source {
+        return Some("one_source");
+    }
+    let Some(h5) = chain.standing_height else { return Some("not_listed") };
+    if chain.tip >= h5.saturating_add(crate::chain::MARGIN) && chain.standing_tip.is_none() {
+        return Some("unknown_state");
+    }
+    Some("waiting")
+}
+
+#[derive(Debug, Serialize)]
+pub struct V2NewAddress {
+    template: &'static str,
+    address: String,
+    index: u32,
+}
+
+/// Hands out the next receiving address of the current default template or, when asked, e2-pq2.
+#[tauri::command]
+pub async fn v2_new_address(state: State<'_, AppState>, e2pq2: bool) -> Res<V2NewAddress> {
+    new_v2_address(&state, e2pq2).await
+}
+
+async fn new_v2_address(state: &AppState, e2pq2: bool) -> Res<V2NewAddress> {
+    state.touch();
+    let bound = state.v2_bound()?;
+    let _book_op = state.v2_book_ops.lock().await;
+    state.still_v2_open(&bound)?;
+    let chain = current_chain(&state.sources, &mut Flags::default()).await;
+    state.answered_v2(&bound)?;
+    if bound.legacy {
+        return Err(v2_address_failure("legacy"));
+    }
+    let chain = chain?;
+    let default = v2_default_template(&chain).ok_or_else(|| v2_address_failure("waiting"))?;
+    let template = if e2pq2 { V2Template::E2Pq2 } else { default };
+    let eligible_index = |book: &V2Book| {
+        if e2pq2 {
+            if let Some(reason) = v2_e2_blocked(&chain, book) {
+                return Err(v2_address_failure(reason));
+            }
+        }
+        v2_receiving_index(book, template).map_err(v2_address_failure)
+    };
+    let index = state.edit_v2_book_of(&bound, |book| eligible_index(book))??;
+    let address = state.v2_tree_of(&bound, template, RECEIVE_CHAIN, index)?.address;
+    state.edit_v2_book_of(&bound, |book| {
+        let next = eligible_index(book)?;
+        // An index equal to issued has no address in a sound book. Refuse to reissue one recorded
+        // elsewhere in an edited book.
+        if book.find(&address).is_some() {
+            return Err(Failure::new("v2_book_unavailable"));
+        }
+        let c = &mut book.template_mut(template).chains[RECEIVE_CHAIN as usize];
+        if next != index || !c.issue(index, &address) {
+            return Err(v2_address_failure("gap_limit"));
+        }
+        Ok(())
+    })??;
+    state.still_v2_open(&bound)?;
+    Ok(V2NewAddress { template: template.name(), address, index })
+}
+
+/// Turning e2-pq2 on requires a scan before any more version 2 addresses are handed out.
+#[tauri::command]
+pub async fn v2_set_e2pq2(state: State<'_, AppState>, enabled: bool) -> Res<()> {
+    set_v2_e2pq2(&state, enabled).await
+}
+
+async fn set_v2_e2pq2(state: &AppState, enabled: bool) -> Res<()> {
+    state.touch();
+    let bound = state.v2_bound()?;
+    let _book_op = state.v2_book_ops.lock().await;
+    state.edit_v2_book_of(&bound, |book| {
+        if enabled && !book.e2pq2 {
+            book.require_scan();
+        }
+        book.e2pq2 = enabled;
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -1589,6 +2051,247 @@ async fn check_reserved(state: &AppState, bound: &Bound, sources: &Sources, flag
         })
         .is_ok();
     Ok(answered_all && saved)
+}
+
+fn v2_first_height(template: V2Template, net: &crate::net::Network) -> Option<u32> {
+    match template {
+        V2Template::C0Pq2 | V2Template::E2Pq2 => Some(net.v2_first_height),
+        V2Template::E4Hybrid3 => net.standing.map(|s| s.height.max(net.v2_first_height)),
+    }
+}
+
+// Version 2 uses the current history and coin requests here in both recovery and refresh.
+async fn v2_history(state: &AppState, bound: &V2Bound, addresses: &[String], from: u32) -> Res<Option<History>> {
+    let answer = state.sources.history(addresses, from).await;
+    state.answered_v2(bound)?;
+    Ok(answer.value.ok())
+}
+
+async fn v2_coins(state: &AppState, bound: &V2Bound, address: &str) -> Res<crate::sources::Answer<Result<Coins, ApiError>>> {
+    let answer = state.sources.coins(address).await;
+    state.answered_v2(bound)?;
+    Ok(answer)
+}
+
+#[derive(Debug, Serialize)]
+pub struct V2ScanResult {
+    found: usize,
+    templates: BTreeMap<&'static str, V2ScanProgress>,
+}
+
+#[tauri::command]
+pub async fn v2_scan(state: State<'_, AppState>, wider: bool) -> Res<V2ScanResult> {
+    scan_v2(&state, wider).await
+}
+
+async fn scan_v2(state: &AppState, wider: bool) -> Res<V2ScanResult> {
+    state.touch();
+    let bound = state.v2_bound()?;
+    let _book_op = state.v2_book_ops.lock().await;
+    let initial = state.edit_v2_book_of(&bound, |b| {
+        b.require_scan();
+        b.clone()
+    })?;
+    let chain = current_chain(&state.sources, &mut Flags::default()).await;
+    state.answered_v2(&bound)?;
+    let tip = chain?.tip;
+    let net = crate::net::network();
+    let mut found = 0;
+    for template in V2_TEMPLATES {
+        if template == V2Template::E2Pq2 && !initial.e2pq2 {
+            continue;
+        }
+        let from = v2_first_height(template, net).filter(|h| *h <= tip);
+        for c in [RECEIVE_CHAIN, CHANGE_CHAIN] {
+            let minimum = if wider {
+                initial.template(template).chains[c as usize].scanned.saturating_add(WIDER_SCAN)
+            } else {
+                GAP_LIMIT
+            };
+            found += scan_v2_chain(state, &bound, template, c, from, tip, minimum).await?;
+        }
+    }
+    state.edit_v2_book_of(&bound, |b| {
+        if b.scan_revision == initial.scan_revision {
+            b.scan_needed = false;
+        }
+        let templates = V2_TEMPLATES.into_iter().map(|t| (t.name(), V2ScanProgress::from(b.template(t)))).collect();
+        V2ScanResult { found, templates }
+    })
+}
+
+async fn scan_v2_chain(
+    state: &AppState,
+    bound: &V2Bound,
+    template: V2Template,
+    chain: u32,
+    from: Option<u32>,
+    tip: u32,
+    minimum: u32,
+) -> Res<usize> {
+    let mut found = 0;
+    let c = chain as usize;
+    let batch = crate::api::MAX_HISTORY_ADDRESSES as u32;
+    let mut at = 0;
+    let mut addresses = Vec::new();
+    while !state.edit_v2_book_of(bound, |b| b.template(template).chains[c].scan_done(0, at, minimum))? {
+        let end = at.saturating_add(batch).min(crate::keys::MAX_PQ2_INDEX + 1);
+        if end == at {
+            return Err(Failure::new("v2_scan_limit"));
+        }
+        if let Some(from) = from {
+            let part = (at..end).map(|i| Ok(state.v2_tree_of(bound, template, chain, i)?.address)).collect::<Res<Vec<_>>>()?;
+            let history = v2_history(state, bound, &part, from).await?.ok_or_else(|| Failure::new("history_unavailable"))?;
+            // Save the history hits before coin lookups, which might fail partway through this batch.
+            if history.used.iter().any(|used| *used) {
+                found += state.edit_v2_book_of(bound, |b| {
+                    let c = &mut b.template_mut(template).chains[c];
+                    let mut new = 0;
+                    for (index, (address, used)) in (at..end).zip(part.iter().zip(&history.used)) {
+                        if *used && c.mark_used(index, address) {
+                            new += 1;
+                        }
+                    }
+                    new
+                })?;
+            }
+            if history.tip_height < tip {
+                return Err(Failure::new("history_unavailable"));
+            }
+            for (index, (address, used)) in (at..end).zip(part.iter().zip(history.used)) {
+                let coins = v2_coins(state, bound, address).await?;
+                if !used && anything_paid(&coins.value?)
+                    && state.edit_v2_book_of(bound, |b| b.template_mut(template).chains[c].mark_used(index, address))?
+                {
+                    found += 1;
+                }
+            }
+            addresses.extend(part);
+        }
+        at = end;
+    }
+
+    let reserved = state.edit_v2_book_of(bound, |b| {
+        let mut c = b.template(template).chains[c].clone();
+        c.scanned_to(at);
+        c.reserved()
+    })?;
+    let mut checked = Vec::new();
+    for index in reserved.into_iter().take_while(|i| *i < at) {
+        // Before the template's first block, derive just the reserved addresses. No history or coins
+        // need looking up, but the reservation and its watermark still go into the book.
+        let address = match addresses.get(index as usize) {
+            Some(address) => address.clone(),
+            None => state.v2_tree_of(bound, template, chain, index)?.address,
+        };
+        checked.push((index, address));
+    }
+    state.edit_v2_book_of(bound, |b| {
+        let t = b.template_mut(template);
+        let chain = &mut t.chains[c];
+        if chain.scan_done(0, at, minimum) {
+            t.scanned_height[c] = tip;
+        }
+        chain.scanned_to(at);
+        for (index, address) in checked {
+            if !chain.used.contains(&index) && !chain.handed_out.contains(&index) {
+                chain.addresses.insert(index, address);
+                chain.checked.insert(index, tip);
+            }
+        }
+    })?;
+    Ok(found)
+}
+
+async fn v2_history_since(state: &AppState, bound: &V2Bound, addresses: &[String], start: u32, from: u32) -> Res<Option<History>> {
+    let Some(history) = v2_history(state, bound, addresses, from).await? else { return Ok(None) };
+    if history.tip_height >= from {
+        return Ok(Some(history));
+    }
+    if history.tip_height < start {
+        return Ok(None);
+    }
+    let again = start.max(history.tip_height.saturating_sub(HISTORY_OVERLAP));
+    Ok(v2_history(state, bound, addresses, again).await?.filter(|h| h.tip_height >= again))
+}
+
+struct V2Reserved {
+    template: V2Template,
+    chain: u32,
+    index: u32,
+    address: String,
+}
+
+async fn check_v2_reserved(state: &AppState, bound: &V2Bound, tip: u32) -> Res<bool> {
+    let Ok(_book_op) = state.v2_book_ops.try_lock() else { return Ok(false) };
+    let book = match state.edit_v2_book_of(bound, |b| b.clone()) {
+        Ok(book) => book,
+        Err(f) if f.code == "v2_book_unavailable" => return Ok(false),
+        Err(f) => return Err(f),
+    };
+    let mut by_height: BTreeMap<(u32, u32), Vec<V2Reserved>> = BTreeMap::new();
+    let mut complete = true;
+    for template in V2_TEMPLATES {
+        let Some(start) = v2_first_height(template, crate::net::network()).filter(|h| *h <= tip) else { continue };
+        for (c, chain) in book.template(template).chains.iter().enumerate() {
+            for index in chain.reserved() {
+                let from = chain.checked.get(&index).map_or(start, |h| start.max(h.saturating_sub(HISTORY_OVERLAP)));
+                if from > tip {
+                    complete = false;
+                    continue;
+                }
+                let address = match chain.addresses.get(&index) {
+                    Some(address) => address.clone(),
+                    // A use may have extended this range since its last recovery scan.
+                    None => state.v2_tree_of(bound, template, c as u32, index)?.address,
+                };
+                by_height.entry((start, from)).or_default().push(V2Reserved { template, chain: c as u32, index, address });
+            }
+        }
+    }
+
+    let mut checked = Vec::new();
+    let mut found = Vec::new();
+    'ask: for ((start, from), list) in &by_height {
+        for part in list.chunks(crate::api::MAX_HISTORY_ADDRESSES) {
+            let addresses: Vec<String> = part.iter().map(|entry| entry.address.clone()).collect();
+            let Some(history) = v2_history_since(state, bound, &addresses, *start, *from).await? else {
+                complete = false;
+                break 'ask;
+            };
+            for (entry, used) in part.iter().zip(history.used) {
+                if !used {
+                    checked.push((entry, history.tip_height));
+                } else {
+                    match state.v2_tree_of(bound, entry.template, entry.chain, entry.index) {
+                        Ok(tree) if tree.address == entry.address => found.push(entry),
+                        Err(f) if f.code == "locked" => return Err(f),
+                        _ => complete = false,
+                    }
+                }
+            }
+        }
+    }
+    if checked.is_empty() && found.is_empty() {
+        return Ok(complete);
+    }
+    // Save the uses and watermarks together. A failed write leaves these blocks to be checked again.
+    match state.edit_v2_book_of(bound, |b| {
+        for (entry, tip) in checked {
+            let c = &mut b.template_mut(entry.template).chains[entry.chain as usize];
+            if entry.index < c.issued && !c.used.contains(&entry.index) && !c.handed_out.contains(&entry.index) {
+                c.addresses.entry(entry.index).or_insert_with(|| entry.address.clone());
+                c.checked.insert(entry.index, tip);
+            }
+        }
+        for entry in found {
+            b.record_use(entry.template, entry.chain, entry.index, &entry.address);
+        }
+    }) {
+        Ok(()) => Ok(complete),
+        Err(f) if f.code == "locked" => Err(f),
+        Err(_) => Ok(false),
+    }
 }
 
 /// What the review shows of a payment from a pq2 address.
@@ -5827,6 +6530,8 @@ mod pq2_tests {
         asked: Arc<Mutex<Vec<String>>>,
         /// When set, what the second source answers to /api/state (the first answers `state`).
         state_b: Arc<Mutex<Option<Value>>>,
+        /// Whether the second source fails state requests.
+        state_b_unavailable: Arc<AtomicBool>,
         /// When set, the second source's confirmed outputs by address, instead of `utxos`.
         utxos_b: Arc<Mutex<Option<HashMap<String, Vec<Value>>>>>,
     }
@@ -6053,6 +6758,9 @@ mod pq2_tests {
             let n = net.clone();
             routed(move |first, body| {
                 let path = first.split(' ').nth(1).unwrap_or("");
+                if path == "/api/state" && n.state_b_unavailable.load(Ordering::SeqCst) {
+                    return response(503, r#"{"error":"unavailable"}"#);
+                }
                 if let Some(state) = guard(&n.state_b).clone().filter(|_| path == "/api/state") {
                     return response(200, &state.to_string());
                 }
@@ -7990,5 +8698,569 @@ mod pq2_tests {
         // A vault that is gone leaves an orphaned record and book behind; creating removes both.
         remove_orphaned_record(state).unwrap();
         assert!(!state.pq2_path().exists());
+    }
+
+    mod v2_tests {
+        use super::*;
+        use crate::chain::{tests::m5_state, H5, MARGIN, SLHDSA128S_HEIGHT, V2_FIRST_HEIGHT};
+        use V2Template::{C0Pq2, E2Pq2, E4Hybrid3};
+
+        fn edit<R>(w: &Wallet, change: impl FnOnce(&mut V2Book) -> R) -> R {
+            w.state.edit_v2_book_of(&w.state.v2_bound().unwrap(), change).unwrap()
+        }
+
+        fn book(w: &Wallet) -> V2Book {
+            edit(w, |book| book.clone())
+        }
+
+        fn address(w: &Wallet, template: V2Template, chain: u32, index: u32) -> String {
+            w.state.v2_tree_of(&w.state.v2_bound().unwrap(), template, chain, index).unwrap().address
+        }
+
+        fn receive(w: &Wallet, e2pq2: bool) -> Res<V2NewAddress> {
+            block(new_v2_address(&w.state, e2pq2))
+        }
+
+        fn view(w: &Wallet) -> V2View {
+            block(overview_of(&w.state)).unwrap().v2
+        }
+
+        fn reserve(w: &Wallet, template: V2Template, chain: u32, index: u32, checked: Option<u32>) -> String {
+            let address = address(w, template, chain, index);
+            edit(w, |book| {
+                let c = &mut book.template_mut(template).chains[chain as usize];
+                c.issued = c.issued.max(index + 1);
+                c.addresses.insert(index, address.clone());
+                if let Some(checked) = checked {
+                    c.checked.insert(index, checked);
+                }
+            });
+            address
+        }
+
+        #[test]
+        fn new_words_have_a_ready_book_and_restored_words_keep_an_existing_one() {
+            let secret = words(0x21);
+            let w = wallet("v2-open-made-here", secret.clone(), true, m5_state(H5 + MARGIN, false, false));
+            let initial = book(&w);
+            assert_eq!(initial.wallet, address(&w, C0Pq2, 0, 0));
+            assert!(!initial.scan_needed && !initial.e2pq2);
+            let issued = receive(&w, false).unwrap();
+            assert_eq!(issued.index, 0);
+            block(set_v2_e2pq2(&w.state, true)).unwrap();
+            let saved = std::fs::read(w.state.v2_book_path()).unwrap();
+            w.state.lock();
+            w.state.open_session(&secret, w.state.generation(), false).unwrap();
+            assert_eq!(std::fs::read(w.state.v2_book_path()).unwrap(), saved);
+            let kept = book(&w);
+            assert!(kept.scan_needed && kept.e2pq2);
+            assert_eq!(kept.find(&issued.address), Some((E4Hybrid3, 0, 0)));
+
+            let w = wallet("v2-open-restored", secret, false, m5_state(H5 + MARGIN, false, false));
+            assert!(book(&w).scan_needed);
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_scan_needed");
+        }
+
+        #[test]
+        fn opening_can_replace_foreign_or_invalid_json_but_preserves_an_unreadable_path() {
+            let secret = words(0x22);
+            let w = wallet("v2-bad-book", secret.clone(), false, m5_state(H5 + MARGIN, false, false));
+            let expected = book(&w);
+            let path = w.state.v2_book_path();
+            let mut foreign = V2Book::new("another-wallet", true);
+            assert!(foreign.template_mut(E4Hybrid3).chains[0].issue(0, "another-address"));
+            for bytes in [serde_json::to_vec(&foreign).unwrap(), b"{bad json".to_vec()] {
+                std::fs::write(&path, &bytes).unwrap();
+                assert_eq!(receive(&w, false).unwrap_err().code, "v2_book_unavailable");
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                w.state.lock();
+                w.state.open_session(&secret, w.state.generation(), false).unwrap();
+                assert_eq!(book(&w), expected);
+            }
+
+            w.state.lock();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            w.state.open_session(&secret, w.state.generation(), false).unwrap();
+            assert!(path.is_dir());
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_book_unavailable");
+            let view = view(&w);
+            assert_eq!(view.blocked, Some("book_unavailable"));
+            assert!(!view.complete && view.current_address.is_none());
+        }
+
+        #[test]
+        fn the_v2_book_goes_with_the_wallet() {
+            let w = wallet("v2-orphan", words(0x31), true, m5_state(H5 + MARGIN, false, false));
+            let path = w.state.v2_book_path();
+            assert!(path.is_file());
+            w.state.lock();
+            remove_orphaned_record(&w.state).unwrap();
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn removing_and_restoring_the_same_words_requires_recovery_again() {
+            let secret = words(0x32);
+            let w = wallet("v2-remove-and-restore", secret.clone(), true, m5_state(H5 + MARGIN, false, false));
+            let password = "correct horse";
+            vault::create(&w.state.vault_path(), password, &secret).unwrap();
+            assert_eq!(receive(&w, false).unwrap().index, 0);
+            block(remove_wallet(&w.state, password.into(), None, |_| std::future::ready(true))).unwrap();
+            assert!(!w.state.v2_book_path().exists());
+            restore_wallet_from_text(&w.state, secret.recovery_text().to_string(), password.into()).unwrap();
+            assert!(book(&w).scan_needed);
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_scan_needed");
+        }
+
+        #[test]
+        fn a_backup_code_recovers_and_watches_every_enabled_chain_without_issuing() {
+            let secret = Secret::Legacy { seed: crate::keys::SecretBytes(Zeroizing::new([0x35; 32])) };
+            let secret = Secret::from_backup_code(secret.recovery_text().as_str()).unwrap();
+            let tip = H5 + 100;
+            let w = wallet("v2-backup-code", secret, false, m5_state(tip, false, false));
+            assert!(w.state.snapshot().unwrap().bound.is_none());
+            assert!(book(&w).scan_needed);
+            assert_eq!(book(&w).wallet, address(&w, C0Pq2, 0, 0));
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_legacy");
+
+            block(set_v2_e2pq2(&w.state, true)).unwrap();
+            let change = address(&w, E4Hybrid3, CHANGE_CHAIN, 0);
+            guard(&w.net.utxos).insert(change.clone(), vec![utxo('a', 0, 17_000, H5 + 1)]);
+            let scanned = block(scan_v2(&w.state, false)).unwrap();
+            assert_eq!(scanned.found, 1);
+            for t in V2_TEMPLATES {
+                assert_eq!(scanned.templates[t.name()].scanned_height, [tip, tip]);
+                let t = book(&w).template(t).clone();
+                for chain in t.chains {
+                    assert!(chain.scanned >= GAP_LIMIT && chain.checked.values().all(|h| *h == tip));
+                }
+            }
+            let starts = guard(&w.net.history_from);
+            assert_eq!(starts.iter().filter(|h| **h == V2_FIRST_HEIGHT).count(), 8);
+            assert_eq!(starts.iter().filter(|h| **h == H5).count(), 6);
+            drop(starts);
+
+            // The disabled template's reserved addresses still get checked.
+            block(set_v2_e2pq2(&w.state, false)).unwrap();
+            let reserved = address(&w, E2Pq2, RECEIVE_CHAIN, 0);
+            *guard(&w.net.state) = m5_state(tip + 1, false, false);
+            guard(&w.net.history).insert(reserved.clone(), tip + 1);
+            guard(&w.net.utxos).insert(reserved.clone(), vec![utxo('b', 0, 23_000, tip + 1)]);
+            let view = view(&w);
+            assert!(view.complete && !view.e2pq2);
+            assert_eq!(view.blocked, Some("legacy"));
+            assert!(view.current_address.is_none());
+            assert_eq!(view.templates[E4Hybrid3.name()].addresses[0].address, change);
+            assert_eq!(view.templates[E2Pq2.name()].addresses[0].address, reserved);
+            assert!(book(&w).template(E2Pq2).chains[0].used.contains(&0));
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_legacy");
+            assert_eq!(receive(&w, true).unwrap_err().code, "v2_legacy");
+        }
+
+        #[test]
+        fn the_default_switches_at_the_margin_and_each_address_stays_watched() {
+            let w = wallet("v2-switch", words(0x36), true, m5_state(H5 + 5, false, false));
+            let paid = receive(&w, false).unwrap();
+            let c0 = receive(&w, false).unwrap();
+            assert_eq!((c0.template, c0.index), ("c0-pq2", 1));
+            let initial = view(&w);
+            assert_eq!(initial.current_address.as_deref(), Some(c0.address.as_str()));
+            assert_eq!(initial.e4_blocked, Some("waiting"));
+
+            *guard(&w.net.state) = m5_state(H5 + 6, false, false);
+            guard(&w.net.utxos).insert(paid.address.clone(), vec![utxo('c', 0, 9_000, H5)]);
+            let e4 = receive(&w, false).unwrap();
+            assert_eq!((e4.template, e4.index), ("e4-hybrid3", 0));
+            let after_switch = view(&w);
+            assert_eq!((after_switch.template, after_switch.e4_blocked), (Some("e4-hybrid3"), None));
+            assert_eq!(after_switch.current_address.as_deref(), Some(e4.address.as_str()));
+            assert_eq!(after_switch.templates[C0Pq2.name()].spendable, 9_000);
+
+            *guard(&w.net.state) = m5_state(H5 + 5, false, false);
+            guard(&w.net.asked).clear();
+            let after_reorg = view(&w);
+            assert_eq!(after_reorg.template, Some("c0-pq2"));
+            assert_eq!(after_reorg.current_address.as_deref(), Some(c0.address.as_str()));
+            assert!(guard(&w.net.asked).contains(&e4.address));
+            assert_eq!(book(&w).find(&e4.address), Some((E4Hybrid3, 0, 0)));
+            let next = receive(&w, false).unwrap();
+            assert_eq!((next.template, next.index), ("c0-pq2", 2));
+
+            *guard(&w.net.state) = m5_state(H5 + 6, false, false);
+            assert_eq!(view(&w).current_address.as_deref(), Some(e4.address.as_str()));
+        }
+
+        #[test]
+        fn m5_fallbacks_report_why_and_still_allow_c0() {
+            let w = wallet("v2-m5-fallbacks", words(0x37), true, m5_state(H5 + 6, false, false));
+            *guard(&w.net.state_b) = Some(m4_state(H5 + 6, false));
+            assert_eq!(receive(&w, false).unwrap().template, "c0-pq2");
+            let old = view(&w);
+            assert_eq!((old.blocked, old.e4_blocked), (None, Some("source_not_upgraded")));
+
+            *guard(&w.net.state_b) = None;
+            w.net.state_b_unavailable.store(true, Ordering::SeqCst);
+            assert_eq!(receive(&w, false).unwrap().template, "c0-pq2");
+            let one = view(&w);
+            assert_eq!((one.blocked, one.e4_blocked), (None, Some("one_source")));
+            w.net.state_b_unavailable.store(false, Ordering::SeqCst);
+
+            *guard(&w.net.state) = m4_state(H5 + 6, false);
+            assert_eq!(view(&w).e4_blocked, Some("not_listed"));
+            let mut unknown = m5_state(H5 + 6, false, false);
+            unknown["tripwire"]["standing"] = Value::Null;
+            *guard(&w.net.state) = unknown;
+            assert_eq!(receive(&w, false).unwrap().template, "c0-pq2");
+            assert_eq!(view(&w).e4_blocked, Some("unknown_state"));
+        }
+
+        #[test]
+        fn c0_waits_for_slh_dsa_and_the_six_block_margin() {
+            let w = wallet("v2-c0-waiting", words(0x38), true, m3_state(SLHDSA128S_HEIGHT + MARGIN, false));
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_waiting");
+            let waiting = view(&w);
+            assert_eq!((waiting.template, waiting.blocked), (None, Some("waiting")));
+            assert!(waiting.current_address.is_none());
+            *guard(&w.net.state) = m4_state(SLHDSA128S_HEIGHT + MARGIN - 1, false);
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_waiting");
+            *guard(&w.net.state) = m4_state(SLHDSA128S_HEIGHT + MARGIN, false);
+            assert_eq!(receive(&w, false).unwrap().template, "c0-pq2");
+        }
+
+        #[test]
+        fn the_optional_template_needs_permission_recovery_and_a_known_lattice_state() {
+            let tip = H4T + MARGIN;
+            let w = wallet("v2-e2-option", words(0x39), true, m4_state(tip, false));
+            assert_eq!(receive(&w, true).unwrap_err().code, "v2_e2pq2_off");
+            block(set_v2_e2pq2(&w.state, true)).unwrap();
+            let revision = book(&w).scan_revision;
+            block(set_v2_e2pq2(&w.state, true)).unwrap();
+            assert_eq!(book(&w).scan_revision, revision);
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_scan_needed");
+            assert_eq!(receive(&w, true).unwrap_err().code, "v2_scan_needed");
+            block(scan_v2(&w.state, false)).unwrap();
+
+            let mut slh_only = m4_state(tip, false);
+            slh_only["deployments"].as_object_mut().unwrap().remove("p2mr_lattice_tripwire");
+            slh_only["tripwire"].as_object_mut().unwrap().remove("lattice");
+            *guard(&w.net.state_b) = Some(slh_only);
+            assert_eq!(receive(&w, false).unwrap().template, "c0-pq2");
+            assert_eq!(receive(&w, true).unwrap_err().code, "v2_source_not_upgraded");
+
+            let mut unknown = m4_state(tip, false);
+            unknown["tripwire"]["lattice"] = Value::Null;
+            *guard(&w.net.state_b) = Some(unknown);
+            assert_eq!(receive(&w, true).unwrap_err().code, "v2_unknown_state");
+            *guard(&w.net.state_b) = None;
+            *guard(&w.net.state) = m4_state(tip - 1, false);
+            assert_eq!(receive(&w, true).unwrap_err().code, "v2_waiting");
+
+            *guard(&w.net.state) = m4_state(tip, false);
+            let e2 = receive(&w, true).unwrap();
+            assert_eq!((e2.template, e2.index), ("e2-pq2", GAP_LIMIT));
+            block(set_v2_e2pq2(&w.state, false)).unwrap();
+            guard(&w.net.utxos).insert(e2.address, vec![utxo('d', 0, 4_000, tip)]);
+            assert_eq!(receive(&w, true).unwrap_err().code, "v2_e2pq2_off");
+            assert_eq!(view(&w).templates[E2Pq2.name()].spendable, 4_000);
+        }
+
+        #[test]
+        fn a_full_c0_receiving_gap_does_not_block_e4() {
+            let w = wallet("v2-gap", words(0x3a), true, m5_state(H5 + 5, false, false));
+            let mut latest = String::new();
+            for i in 0..GAP_LIMIT {
+                let address = receive(&w, false).unwrap();
+                assert_eq!((address.template, address.index), ("c0-pq2", i));
+                latest = address.address;
+            }
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_gap_limit");
+            let full = view(&w);
+            assert_eq!(full.blocked, Some("gap_limit"));
+            assert_eq!(full.current_address.as_deref(), Some(latest.as_str()));
+            assert_eq!(full.templates[C0Pq2.name()].progress.issued, [GAP_LIMIT, 0]);
+
+            *guard(&w.net.state) = m5_state(H5 + 6, false, false);
+            let e4 = receive(&w, false).unwrap();
+            assert_eq!((e4.template, e4.index), ("e4-hybrid3", 0));
+        }
+
+        #[test]
+        fn retired_pq2_receiving_leaves_the_file_byte_for_byte() {
+            let w = wallet("v2-pq2-retired", words(0x3b), true, m4_state(H4T + 10, false));
+            let path = w.state.pq2_path();
+            let bytes = std::fs::read(&path).unwrap();
+            assert_eq!(retired_pq2_new_address().unwrap_err().code, "pq2_retired");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+
+        #[test]
+        fn only_an_unused_handed_out_index_can_be_current() {
+            let w = wallet("v2-current", words(0x41), false, m5_state(H5 + 6, false, false));
+            let scanned = block(scan_v2(&w.state, false)).unwrap();
+            assert_eq!(scanned.templates[E4Hybrid3.name()].issued, [20, 20]);
+            assert_eq!(scanned.templates[E2Pq2.name()].issued, [0, 0]);
+            assert!(view(&w).current_address.is_none());
+            let issued = receive(&w, false).unwrap();
+            assert_eq!((issued.template, issued.index), ("e4-hybrid3", 20));
+            assert_eq!(view(&w).current_address.as_deref(), Some(issued.address.as_str()));
+
+            let later = address(&w, E4Hybrid3, 0, 42);
+            edit(&w, |b| {
+                assert!(b.record_use(E4Hybrid3, 0, issued.index, &issued.address));
+                assert!(b.record_use(E4Hybrid3, 0, 42, &later));
+            });
+            let held = w.state.v2_book_ops.try_lock().unwrap();
+            guard(&w.net.history_from).clear();
+            let after = view(&w);
+            assert!(guard(&w.net.history_from).is_empty());
+            assert_eq!(after.templates[E4Hybrid3.name()].progress.issued[0], 63);
+            assert_eq!(after.blocked, Some("scan_needed"));
+            assert!(after.current_address.is_none() && !after.complete);
+            drop(held);
+        }
+
+        #[test]
+        fn recovery_below_h5_skips_e4_requests_and_its_checks_resume_at_h5() {
+            let tip = H5 - 1;
+            let w = wallet("v2-before-h5", words(0x42), false, m5_state(tip, false, false));
+            let e4 = address(&w, E4Hybrid3, CHANGE_CHAIN, 0);
+            guard(&w.net.utxos).insert(e4.clone(), vec![utxo('a', 0, 8_000, tip)]);
+            let scanned = block(scan_v2(&w.state, false)).unwrap();
+            assert_eq!(scanned.found, 0);
+            assert_eq!(scanned.templates[E4Hybrid3.name()].scanned, [20, 20]);
+            assert_eq!(scanned.templates[E4Hybrid3.name()].issued, [20, 20]);
+            assert_eq!(scanned.templates[E4Hybrid3.name()].scanned_height, [tip, tip]);
+            assert_eq!(scanned.templates[E2Pq2.name()].scanned_height, [0, 0]);
+            assert_eq!(*guard(&w.net.history_from), vec![V2_FIRST_HEIGHT; 4]);
+            assert_eq!(guard(&w.net.asked).len(), 80);
+            assert!(!guard(&w.net.asked).contains(&e4));
+            for c in &book(&w).template(E4Hybrid3).chains {
+                assert_eq!(c.checked.len(), 20);
+                assert!(c.checked.values().all(|h| *h == tip));
+            }
+
+            *guard(&w.net.state) = m5_state(H5, false, false);
+            guard(&w.net.history_from).clear();
+            guard(&w.net.history).insert(e4.clone(), H5);
+            guard(&w.net.utxos).insert(e4, vec![utxo('a', 0, 8_000, H5)]);
+            let view = view(&w);
+            assert_eq!(view.templates[E4Hybrid3.name()].spendable, 8_000);
+            assert!(book(&w).template(E4Hybrid3).chains[1].used.contains(&0));
+            assert_eq!(guard(&w.net.history_from).iter().filter(|h| **h == H5).count(), 4);
+        }
+
+        #[test]
+        fn recovery_starts_use_the_networks_heights() {
+            let net = crate::net::Network { v2_first_height: H5 + 1, ..crate::net::RELEASE };
+            assert_eq!(v2_first_height(C0Pq2, &net), Some(H5 + 1));
+            assert_eq!(v2_first_height(E2Pq2, &net), Some(H5 + 1));
+            assert_eq!(v2_first_height(E4Hybrid3, &net), Some(H5 + 1));
+            let net = crate::net::Network { standing: None, ..net };
+            assert_eq!(v2_first_height(E4Hybrid3, &net), None);
+        }
+
+        #[test]
+        fn recovery_finds_uses_in_later_batches_and_a_wider_scan_looks_past_them() {
+            let tip = V2_FIRST_HEIGHT + 40;
+            let w = wallet("v2-wider", words(0x43), false, m4_state(tip, false));
+            let history = address(&w, C0Pq2, RECEIVE_CHAIN, 19);
+            guard(&w.net.history).insert(history, V2_FIRST_HEIGHT + 1);
+            let coins = address(&w, C0Pq2, RECEIVE_CHAIN, 23);
+            guard(&w.net.utxos).insert(coins, vec![utxo('b', 0, 8_000, V2_FIRST_HEIGHT + 2)]);
+            let incoming = address(&w, C0Pq2, CHANGE_CHAIN, 1);
+            guard(&w.net.incoming).insert(incoming, vec![json!({"txid": "cd".repeat(32), "vout": 0, "sats": 1_000})]);
+            let far = address(&w, C0Pq2, RECEIVE_CHAIN, 65);
+            guard(&w.net.history).insert(far.clone(), V2_FIRST_HEIGHT + 3);
+            let normal = block(scan_v2(&w.state, false)).unwrap();
+            let c0 = &normal.templates[C0Pq2.name()];
+            assert_eq!((normal.found, c0.scanned, c0.issued), (3, [60, 40], [44, 22]));
+            assert_eq!(c0.scanned_height, [tip, tip]);
+            assert_eq!(book(&w).find(&far), None);
+
+            let wider = block(scan_v2(&w.state, true)).unwrap();
+            let c0 = &wider.templates[C0Pq2.name()];
+            assert_eq!((wider.found, c0.scanned, c0.issued), (1, [160, 140], [86, 22]));
+            let book = book(&w);
+            assert_eq!(book.find(&far), Some((C0Pq2, RECEIVE_CHAIN, 65)));
+            assert_eq!(book.template(C0Pq2).chains[0].checked.get(&85), Some(&tip));
+            assert_eq!(receive(&w, false).unwrap().index, 86);
+        }
+
+        #[test]
+        fn a_scan_with_short_history_keeps_the_use_but_does_not_clear_the_requirement() {
+            let tip = V2_FIRST_HEIGHT + 20;
+            let w = wallet("v2-short-history", words(0x44), true, m4_state(tip, false));
+            let paid = address(&w, C0Pq2, RECEIVE_CHAIN, 5);
+            guard(&w.net.history).insert(paid.clone(), V2_FIRST_HEIGHT + 1);
+            guard(&w.net.history_tips).extend([tip - 1; 2]);
+            assert_eq!(block(scan_v2(&w.state, false)).unwrap_err().code, "history_unavailable");
+            let book = book(&w);
+            assert!(book.scan_needed);
+            assert_eq!(book.find(&paid), Some((C0Pq2, RECEIVE_CHAIN, 5)));
+            assert_eq!(book.template(C0Pq2).scanned_height, [0, 0]);
+            assert!(guard(&w.net.asked).is_empty());
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_scan_needed");
+        }
+
+        #[test]
+        fn a_new_scan_requirement_survives_recovery_and_the_pq2_lock_stays_free() {
+            let w = wallet("v2-revision", words(0x45), false, m4_state(V2_FIRST_HEIGHT - 1, false));
+            *guard(&w.state.after_network_answer) = Some(Box::new(|state: &AppState| {
+                assert!(state.v2_book_ops.try_lock().is_err());
+                assert!(state.book_ops.try_lock().is_ok());
+                state.edit_v2_book_of(&state.v2_bound().unwrap(), |b| b.require_scan()).unwrap();
+            }));
+            block(scan_v2(&w.state, false)).unwrap();
+            *guard(&w.state.after_network_answer) = None;
+            assert!(book(&w).scan_needed);
+            assert_eq!(book(&w).scan_revision, 2);
+            block(scan_v2(&w.state, false)).unwrap();
+            assert!(!book(&w).scan_needed);
+        }
+
+        #[test]
+        fn reserved_checks_overlap_clamp_and_leave_failed_writes_to_retry() {
+            let tip = H5 + 20;
+            let w = wallet("v2-history-check", words(0x46), true, m5_state(tip, false, false));
+            reserve(&w, C0Pq2, RECEIVE_CHAIN, 0, Some(tip - 2));
+            reserve(&w, C0Pq2, RECEIVE_CHAIN, 1, Some(V2_FIRST_HEIGHT + 2));
+            reserve(&w, C0Pq2, RECEIVE_CHAIN, 2, None);
+            let e4 = reserve(&w, E4Hybrid3, CHANGE_CHAIN, 0, Some(H5 + 2));
+            reserve(&w, E4Hybrid3, CHANGE_CHAIN, 1, Some(tip + 10));
+            guard(&w.net.history).insert(e4.clone(), H5);
+            guard(&w.net.utxos).insert(e4.clone(), vec![utxo('e', 0, 7_000, H5)]);
+            let before = book(&w);
+            w.state.fail_v2_book_writes.store(1, Ordering::SeqCst);
+            let missed = view(&w);
+            assert!(!missed.complete);
+            assert_eq!(*guard(&w.net.history_from), vec![V2_FIRST_HEIGHT, V2_FIRST_HEIGHT, tip - 8, tip - 8, H5, H5]);
+            assert_eq!(book(&w), before);
+
+            guard(&w.net.history_from).clear();
+            let retried = view(&w);
+            assert_eq!(*guard(&w.net.history_from), vec![V2_FIRST_HEIGHT, V2_FIRST_HEIGHT, tip - 8, tip - 8, H5, H5]);
+            let book = book(&w);
+            let c0 = &book.template(C0Pq2).chains[0];
+            let e4_change = &book.template(E4Hybrid3).chains[1];
+            assert!(c0.checked.values().all(|h| *h == tip));
+            assert!(e4_change.used.contains(&0));
+            assert_eq!(e4_change.checked.get(&1), Some(&(tip + 10)));
+            assert_eq!(retried.templates[E4Hybrid3.name()].addresses[0].address, e4);
+        }
+
+        #[test]
+        fn a_history_retry_after_a_reorg_never_asks_below_the_template_start() {
+            let w = wallet("v2-history-reorg", words(0x47), true, m5_state(H5 + 20, false, false));
+            let e4 = reserve(&w, E4Hybrid3, RECEIVE_CHAIN, 0, Some(H5 + 10));
+            guard(&w.net.history).insert(e4, H5);
+            guard(&w.net.history_tips).extend([H5 + 1; 4]);
+            assert!(view(&w).complete);
+            assert_eq!(*guard(&w.net.history_from), vec![H5 + 4, H5 + 4, H5, H5]);
+            assert!(book(&w).template(E4Hybrid3).chains[0].used.contains(&0));
+        }
+
+        #[test]
+        fn the_v2_overview_shows_statuses_totals_and_saves_uses() {
+            use Pq2Status::{Pending, Protected, Unprotected};
+
+            let w = wallet("v2-statuses", words(0x48), true, m5_state(H5 + 6, false, false));
+            let c0 = address(&w, C0Pq2, 0, 0);
+            let e2 = address(&w, E2Pq2, 0, 0);
+            let e4 = address(&w, E4Hybrid3, 0, 0);
+            edit(&w, |b| {
+                for (template, address) in [(C0Pq2, &c0), (E2Pq2, &e2), (E4Hybrid3, &e4)] {
+                    assert!(b.template_mut(template).chains[0].issue(0, address));
+                }
+            });
+            let mut pending = utxo('b', 0, 3_000, H5);
+            pending["spent_in_mempool"] = json!(true);
+            guard(&w.net.utxos).insert(c0.clone(), vec![utxo('a', 0, 8_000, H5 - 1), pending]);
+            guard(&w.net.incoming).insert(c0, vec![json!({"txid": "ef".repeat(32), "vout": 0, "sats": 2_000})]);
+            guard(&w.net.utxos).insert(e2, vec![utxo('c', 0, 5_000, H4T - 1), utxo('d', 0, 7_000, H4T)]);
+            guard(&w.net.utxos).insert(e4, vec![utxo('e', 0, 6_000, H5 - 1), utxo('f', 0, 7_000, H5)]);
+
+            let overview = view(&w);
+            assert!(overview.complete);
+            assert_eq!((overview.blocked, overview.e4_blocked), (None, None));
+            assert!(overview.current_address.is_none());
+            let c0 = &overview.templates[C0Pq2.name()];
+            assert_eq!((c0.spendable, c0.pending, c0.incoming), (8_000, 3_000, 2_000));
+            assert_eq!(overview.templates[E2Pq2.name()].spendable, 12_000);
+            assert_eq!(overview.templates[E4Hybrid3.name()].spendable, 13_000);
+            let statuses = |view: &V2View, template: V2Template| {
+                view.templates[template.name()].addresses[0].coins.iter().map(|c| c.status).collect::<Vec<_>>()
+            };
+            assert_eq!(statuses(&overview, C0Pq2), vec![Protected, Protected, Pending]);
+            assert_eq!(statuses(&overview, E2Pq2), vec![Unprotected, Protected]);
+            assert_eq!(statuses(&overview, E4Hybrid3), vec![Unprotected, Protected]);
+            for t in V2_TEMPLATES {
+                assert!(book(&w).template(t).chains[0].used.contains(&0));
+            }
+
+            *guard(&w.net.state) = m4_state(H5 + 6, false);
+            assert_eq!(statuses(&view(&w), E4Hybrid3), vec![Pending, Pending]);
+            *guard(&w.net.utxos_b) = Some(HashMap::new());
+            let partial = view(&w);
+            assert!(!partial.complete && !partial.templates[C0Pq2.name()].addresses[0].complete);
+            assert_eq!(partial.templates[C0Pq2.name()].incoming, 10_000);
+        }
+
+        #[test]
+        fn an_address_is_returned_only_after_its_save_and_concurrent_requests_get_distinct_indices() {
+            let w = wallet("v2-issue-save", words(0x49), true, m5_state(H5 + 6, false, false));
+            let before = std::fs::read(w.state.v2_book_path()).unwrap();
+            w.state.fail_v2_book_writes.store(1, Ordering::SeqCst);
+            assert_eq!(receive(&w, false).unwrap_err().code, "v2_book_write_failed");
+            assert_eq!(std::fs::read(w.state.v2_book_path()).unwrap(), before);
+            let (a, b) = std::thread::scope(|s| {
+                let a = s.spawn(|| receive(&w, false).unwrap());
+                let b = receive(&w, false).unwrap();
+                (a.join().unwrap(), b)
+            });
+            assert_ne!(a.address, b.address);
+            assert_eq!([a.index.min(b.index), a.index.max(b.index)], [0, 1]);
+            assert_eq!(book(&w).template(E4Hybrid3).chains[0].issued, 2);
+        }
+
+        #[test]
+        fn requests_from_an_earlier_v2_session_cannot_write_even_for_the_same_wallet() {
+            let secret = words(0x4a);
+            let w = wallet("v2-reopened", secret.clone(), true, m5_state(H5 + 6, false, false));
+            let before = book(&w);
+            let generation = w.state.generation();
+            let bound = w.state.v2_bound().unwrap();
+            *guard(&w.state.after_network_answer) = Some(Box::new(move |state: &AppState| {
+                state.open_session(&secret, state.generation(), false).unwrap();
+            }));
+            assert_eq!(receive(&w, false).unwrap_err().code, "locked");
+            *guard(&w.state.after_network_answer) = None;
+            assert_eq!(w.state.generation(), generation);
+            assert_eq!(book(&w), before);
+            assert_eq!(w.state.edit_v2_book_of(&bound, |b| b.require_scan()).unwrap_err().code, "locked");
+        }
+
+        #[test]
+        fn an_old_recovery_reply_cannot_reach_a_replacement_wallet() {
+            let w = wallet("v2-recovery-replaced", words(0x4b), false, m4_state(V2_FIRST_HEIGHT + 20, false));
+            let old = address(&w, C0Pq2, RECEIVE_CHAIN, 0);
+            guard(&w.net.history).insert(old.clone(), V2_FIRST_HEIGHT + 1);
+            let mut answers = 0;
+            *guard(&w.state.after_network_answer) = Some(Box::new(move |state: &AppState| {
+                answers += 1;
+                if answers == 2 {
+                    state.lock();
+                    state.open_session(&words(0x4c), state.generation(), true).unwrap();
+                }
+            }));
+            assert_eq!(block(scan_v2(&w.state, false)).unwrap_err().code, "locked");
+            *guard(&w.state.after_network_answer) = None;
+            let book = book(&w);
+            assert_eq!(book.wallet, address(&w, C0Pq2, RECEIVE_CHAIN, 0));
+            assert_ne!(book.wallet, old);
+            assert!(!book.scan_needed);
+            assert_eq!(book.scan_revision, 0);
+            assert!(V2_TEMPLATES.iter().all(|t| book.template(*t).chains.iter().all(|c| c.issued == 0)));
+        }
     }
 }

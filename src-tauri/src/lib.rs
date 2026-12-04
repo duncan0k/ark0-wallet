@@ -1,5 +1,6 @@
 mod api;
 mod app;
+mod book_v2;
 mod chain;
 mod confirm;
 mod keys;
@@ -162,6 +163,9 @@ pub fn run() {
             app::confirm_send,
             app::pq2_new_address,
             app::pq2_scan,
+            app::v2_new_address,
+            app::v2_scan,
+            app::v2_set_e2pq2,
             app::plan_rebuild,
             app::activity,
             app::drill_check,
