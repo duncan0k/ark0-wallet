@@ -3450,7 +3450,7 @@ async fn plan_v2_move(state: &AppState, from: Kind, address: Option<String>) -> 
     let others: Vec<&str> = own.watched.iter().map(|t| t.address.as_str()).filter(|a| *a != source.as_str()).collect();
     let pending = lookup.pending_everywhere((&coins).into(), &others, Some(&state.seen_coins), &mut flags).await?;
     let name = account_name(from, Some(source));
-    let earlier = earlier_payments(&sent, &name, &coins.spendable, &pending);
+    let earlier = earlier_payments_for_send(&sent, &name, &coins.spendable, &pending, true);
     let (_, book) = state.payment_books(&snapshot)?;
     let (move_to, script_pubkey) = v2_change(state, &snapshot, &book, &chain)?.map_err(v2_address_failure)?;
     state.with_v2_session(&snapshot.v2, |session| check_v2_change_index(session, &book, &move_to))?;
@@ -4261,7 +4261,7 @@ async fn recheck_payment(state: &AppState, snapshot: &Snapshot, pending: &mut Pe
         return Err(Failure::new("sending"));
     }
     let account_name = if pending.v2.is_some() { V2_ACCOUNT.into() } else { pending_account(pending) };
-    let earlier = earlier_payments(&sent, &account_name, &coins.spendable, &spending);
+    let earlier = earlier_payments_for_send(&sent, &account_name, &coins.spendable, &spending, pending.move_to.is_some());
     if pending.v2.is_some() {
         check_v2_earlier_unsettled(&sent, &all_spendable, &spending)?;
     }
@@ -4394,7 +4394,7 @@ fn record_allowed(
     // was made may since need covering (this payment must spend one of its coins), or a warning the
     // plan was made without. Then the payment is reviewed again.
     let account = if record.from == V2_ACCOUNT { V2_ACCOUNT.into() } else { pending_account(pending) };
-    let earlier = earlier_payments(sent, &account, &coins.spendable, spending);
+    let earlier = earlier_payments_for_send(sent, &account, &coins.spendable, spending, moving);
     if (record.from == V2_ACCOUNT || moving) && (!earlier_conflicts_available(sent, &account, &earlier)
         || !record.outpoints.iter().all(|point| earlier.usable.iter().any(|c| c.outpoint() == *point)))
     {
@@ -4803,6 +4803,12 @@ struct Earlier {
 }
 
 fn earlier_payments(sent: &[Sent], account: &str, spendable: &[Coin], pending: &PendingCoins) -> Earlier {
+    earlier_payments_for_send(sent, account, spendable, pending, false)
+}
+
+fn earlier_payments_for_send(
+    sent: &[Sent], account: &str, spendable: &[Coin], pending: &PendingCoins, moving: bool,
+) -> Earlier {
     let coins_of = |statuses: &[&str]| -> HashSet<String> {
         sent.iter().filter(|s| !unclear(s) && statuses.contains(&s.status.as_str())).flat_map(|s| s.outpoints.iter().cloned()).collect()
     };
@@ -4810,9 +4816,12 @@ fn earlier_payments(sent: &[Sent], account: &str, spendable: &[Coin], pending: &
     let in_flight = coins_of(&["submitting", "mempool"]);
     let taken: HashSet<String> = sent.iter().filter(|s| s.proven()).flat_map(|s| s.outpoints.iter().cloned()).collect();
     let pending_points: HashSet<String> = pending.coins.iter().map(Coin::outpoint).collect();
+    let exclude_taken = moving || account == V2_ACCOUNT;
     let usable: Vec<Coin> = spendable.iter().filter(|c| {
         let point = c.outpoint();
-        !in_flight.contains(&point) && (account != V2_ACCOUNT || (!taken.contains(&point) && !pending_points.contains(&point)))
+        !in_flight.contains(&point)
+            && (!exclude_taken || !taken.contains(&point))
+            && (account != V2_ACCOUNT || !pending_points.contains(&point))
     }).cloned().collect();
     let recorded: HashSet<(&str, &str)> = sent.iter().flat_map(|s| s.outpoints.iter().map(move |o| (s.txid.as_str(), o.as_str()))).collect();
     let unrecorded = pending.coins.iter().any(|c| {
@@ -11146,6 +11155,59 @@ mod pq2_tests {
             let records = store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap();
             assert_eq!(records.len(), 3);
             assert!(records[0].outpoints.contains(&available));
+        }
+
+        #[test]
+        fn a_move_excludes_coins_spent_by_a_proven_payment() {
+            let w = wallet("move-proven", words(0x7c), true, m4_state(H4T + MARGIN, false));
+            let fixed = w.state.templates().unwrap().0.address;
+            guard(&w.net.utxos).insert(fixed, vec![
+                utxo('a', 0, 250_000, H4T),
+                utxo('b', 0, 100_000, H4T),
+                utxo('c', 0, 150_000, H4T),
+            ]);
+            edit_sent(&w.state, |sent| {
+                sent.push(Sent {
+                    txid: "1".repeat(64),
+                    created: 1,
+                    from: "schnorr".into(),
+                    address: String::new(),
+                    to: "tb1z".into(),
+                    send: 1_000,
+                    fee: 100,
+                    change: 0,
+                    vsize: 1,
+                    size: 1,
+                    signature: "mldsa44".into(),
+                    inputs: 1,
+                    sign_ms: 1.0,
+                    status: "unknown".into(),
+                    confirmations: 0,
+                    proof_verified: false,
+                    reason: String::new(),
+                    outpoints: vec![format!("{}:0", "a".repeat(64))],
+                    doubted: false,
+                    lookup_mark: 0,
+                });
+            }).unwrap();
+            let before = plan_move(&w, Kind::Schnorr, None).unwrap();
+            assert_eq!(before.inputs, 3);
+            edit_sent(&w.state, |sent| {
+                let earlier = &mut sent[0];
+                earlier.status = "confirmed".into();
+                earlier.confirmations = REQUIRED_BLOCKS;
+                earlier.proof_verified = true;
+            }).unwrap();
+            let failed = block(send_plan(&w.state, &before.id, Some("en"), |_| -> std::future::Ready<bool> {
+                panic!("a proven spend must stop the move before the dialog")
+            }));
+            assert_eq!(failed.unwrap_err().code, "coins_changed");
+            assert!(c0_change_book(&w.state).handed_out.is_empty());
+            assert!(guard(&w.net.broadcasts).is_empty());
+
+            let plan = plan_move(&w, Kind::Schnorr, None).unwrap();
+            assert_eq!(plan.send + plan.fee, 250_000);
+            assert_eq!(plan.inputs, 2);
         }
 
         #[test]
