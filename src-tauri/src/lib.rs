@@ -161,6 +161,7 @@ pub fn run() {
             app::overview,
             app::plan_send,
             app::v2_plan_send,
+            app::v2_plan_move,
             app::confirm_send,
             app::pq2_new_address,
             app::pq2_scan,
