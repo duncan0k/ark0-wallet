@@ -3462,10 +3462,10 @@ async fn plan_v2_move(state: &AppState, from: Kind, address: Option<String>) -> 
     outputs.include(Some(move_to.template));
     let lock_time = payment_lock_time(&chain, outputs, "destination_not_ready")
         .map_err(|_| Failure::new("destination_not_ready"))?;
-    let plan = wallet::plan_spend_to(&account, &earlier.usable, &earlier.required, &destination, Amount::All, lock_time, None)?;
     if !earlier_conflicts_available(&sent, &name, &earlier) {
         return Err(Failure::new("earlier_unsettled"));
     }
+    let plan = wallet::plan_spend_to(&account, &earlier.usable, &earlier.required, &destination, Amount::All, lock_time, None)?;
     let went_out = earlier.spent || surfaced(&sent);
     let went_out_unclear = earlier.spent_unclear || surfaced_mempool(&sent);
     let mut id = [0u8; 16];
@@ -4230,9 +4230,11 @@ async fn recheck_payment(state: &AppState, snapshot: &Snapshot, pending: &mut Pe
             check_payment_outputs(state, snapshot.generation, session, pending, own.pq2.as_ref(), &own.v2, &chain)
         })?;
         let coins = lookup.coins(&account.template.address, None, &mut flags).await?;
-        let unspent: HashMap<String, u64> = coins.spendable.iter().map(|c| (c.outpoint(), c.sats)).collect();
-        if !pending.plan.coins.iter().all(|c| unspent.get(&c.outpoint()) == Some(&c.sats)) {
-            return Err(Failure::new("coins_changed"));
+        if pending.move_to.is_none() {
+            let unspent: HashMap<String, u64> = coins.spendable.iter().map(|c| (c.outpoint(), c.sats)).collect();
+            if !pending.plan.coins.iter().all(|c| unspent.get(&c.outpoint()) == Some(&c.sats)) {
+                return Err(Failure::new("coins_changed"));
+            }
         }
         // The ML-DSA-44 leaf of the old pq2 account spends every coin of that address together.
         if pending.pq2.is_some() && pending.path == Path::Mldsa44 && coins.spendable.len() != pending.plan.coins.len() && pending.plan.left == 0 {
@@ -11144,6 +11146,30 @@ mod pq2_tests {
             let records = store::load_existing::<Vec<Sent>>(&w.state.sent_path()).unwrap();
             assert_eq!(records.len(), 3);
             assert!(records[0].outpoints.contains(&available));
+        }
+
+        #[test]
+        fn a_move_refuses_when_the_only_conflict_coin_is_pending() {
+            let (w, source) = funded("move-pending-conflict");
+            guard(&w.net.utxos).get_mut(&source).unwrap().truncate(1);
+            unclear_mldsa_payment(&w, &source);
+            let plan = plan_move(&w, Kind::Pq2, Some(&source)).unwrap();
+            assert_eq!((plan.inputs, plan.replaces), (1, 1));
+
+            guard(&w.net.utxos).get_mut(&source).unwrap()[0]["spent_in_mempool"] = json!(true);
+            let confirm_error = block(send_plan(&w.state, &plan.id, Some("en"), |_| -> std::future::Ready<bool> {
+                panic!("the pending coin must stop the move before the dialog")
+            })).unwrap_err();
+            assert!(guard(&w.state.pending).is_none());
+
+            let plan_error = plan_move(&w, Kind::Pq2, Some(&source)).unwrap_err();
+            assert_eq!(
+                (confirm_error.code.as_str(), plan_error.code.as_str()),
+                ("earlier_unsettled", "earlier_unsettled"),
+            );
+            assert!(guard(&w.state.pending).is_none());
+            assert!(c0_change_book(&w.state).handed_out.is_empty());
+            assert!(guard(&w.net.broadcasts).is_empty());
         }
 
         #[test]
