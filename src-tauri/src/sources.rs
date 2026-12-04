@@ -196,9 +196,11 @@ fn merge_coins(mut a: Coins, b: Coins) -> (Coins, bool) {
             coin.height = coin.height.min(height);
         }
     }
-    a.pending = union(a.pending, b.pending, Coin::outpoint);    a.incoming = union(union(a.incoming, b.incoming, |i| format!("{}:{}", i.txid, i.vout)), lone, |i| format!("{}:{}", i.txid, i.vout));
+    a.pending = union(a.pending, b.pending, Coin::outpoint);
+    a.incoming = union(union(a.incoming, b.incoming, |i| format!("{}:{}", i.txid, i.vout)), lone, |i| format!("{}:{}", i.txid, i.vout));
     for (outpoint, txids) in b.spent_by { a.spent_by.entry(outpoint).or_default().extend(txids); }
     a.unnamed_spenders.extend(b.unnamed_spenders);
+    a.listed_outpoints.extend(b.listed_outpoints);
     a.incoming_complete &= b.incoming_complete;
     a.truncated |= b.truncated;
     (a, disagree)

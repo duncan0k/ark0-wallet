@@ -58,6 +58,9 @@ pub struct Incoming {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Coins {
+    /// Every readable outpoint named by the source, including outputs omitted from the balance.
+    #[serde(skip)]
+    pub(crate) listed_outpoints: HashSet<String>,
     /// Confirmed and not spent by a transaction in the mempool.
     pub spendable: Vec<Coin>,
     /// Confirmed, and spent by a transaction still waiting for a block.
@@ -173,7 +176,6 @@ fn coins_from(status: u16, body: &Value) -> Result<Coins, ApiError> {
     }
     let mut coins = Coins::default();
     // An answer naming one coin twice would make a transaction spend it twice: it is not used at all.
-    let mut listed = std::collections::HashSet::new();
     for u in utxos {
         let txid = u.get("txid").and_then(Value::as_str).filter(|t| is_txid(t)).ok_or(ApiError::Malformed)?;
         let (vout, sats, height) = (
@@ -182,7 +184,7 @@ fn coins_from(status: u16, body: &Value) -> Result<Coins, ApiError> {
             u.get("height").and_then(u32_of).ok_or(ApiError::Malformed)?,
         );
         let coin = Coin { txid: txid.to_string(), vout, sats, height };
-        if height == 0 || !listed.insert(coin.outpoint()) {
+        if height == 0 || !coins.listed_outpoints.insert(coin.outpoint()) {
             return Err(ApiError::Malformed);
         }
         if u.get("spent_in_mempool").and_then(Value::as_bool).ok_or(ApiError::Malformed)? {
@@ -200,22 +202,28 @@ fn coins_from(status: u16, body: &Value) -> Result<Coins, ApiError> {
     // incomplete; one already listed as confirmed counts once, as confirmed.
     let unconfirmed = body.get("unconfirmed").and_then(Value::as_array);
     coins.incoming_complete = body.get("unconfirmed_complete").and_then(Value::as_bool) == Some(true) && unconfirmed.is_some();
-    let mut seen: std::collections::HashSet<String> = coins.spendable.iter().chain(&coins.pending).map(Coin::outpoint).collect();
+    let mut seen = coins.listed_outpoints.clone();
     if unconfirmed.is_some_and(|list| list.len() > MAX_LISTED) {
         coins.incoming_complete = false;
     }
-    for u in unconfirmed.into_iter().flatten().take(MAX_LISTED) {
-        let parsed = (|| {
-            Some(Incoming {
-                txid: u.get("txid")?.as_str().filter(|t| is_txid(t))?.to_string(),
-                vout: u32_of(u.get("vout")?)?,
-                sats: u.get("sats")?.as_u64().filter(|s| *s <= MAX_MONEY)?,
-            })
-        })();
-        match parsed {
-            Some(i) if seen.insert(format!("{}:{}", i.txid, i.vout)) => coins.incoming.push(i),
-            Some(_) => {}
-            None => coins.incoming_complete = false,
+    for (index, u) in unconfirmed.into_iter().flatten().enumerate() {
+        let txid = u.get("txid").and_then(Value::as_str).filter(|t| is_txid(t));
+        let vout = u.get("vout").and_then(u32_of);
+        let (Some(txid), Some(vout)) = (txid, vout) else {
+            coins.incoming_complete = false;
+            continue;
+        };
+        let outpoint = format!("{txid}:{vout}");
+        coins.listed_outpoints.insert(outpoint.clone());
+        if index >= MAX_LISTED {
+            continue;
+        }
+        let Some(sats) = u.get("sats").and_then(Value::as_u64).filter(|s| *s <= MAX_MONEY) else {
+            coins.incoming_complete = false;
+            continue;
+        };
+        if seen.insert(outpoint) {
+            coins.incoming.push(Incoming { txid: txid.to_string(), vout, sats });
         }
     }
     coins.truncated = body.get("truncated").and_then(Value::as_bool) == Some(true);
@@ -231,10 +239,8 @@ fn coins_from(status: u16, body: &Value) -> Result<Coins, ApiError> {
 pub(crate) fn check_coin_addresses(
     listed: &mut HashMap<String, String>, address: &str, coins: &Coins,
 ) -> Result<(), ApiError> {
-    for outpoint in coins.spendable.iter().chain(&coins.pending).map(Coin::outpoint)
-        .chain(coins.incoming.iter().map(|i| format!("{}:{}", i.txid, i.vout)))
-    {
-        let owner = listed.entry(outpoint).or_insert_with(|| address.to_string());
+    for outpoint in &coins.listed_outpoints {
+        let owner = listed.entry(outpoint.clone()).or_insert_with(|| address.to_string());
         if owner != address {
             return Err(ApiError::Malformed);
         }

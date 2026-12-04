@@ -636,10 +636,18 @@ impl AppState {
                     reserved.push((c, i, self.pq2_template(c, i)?.address));
                 }
             }
-            let _ = self.edit_book_raw(|book| match book {
-                Some(b) if b.needs_migration(&wallet) => b.migrate_from_1(&reserved),
-                Some(b) if b.wallet == wallet && b.valid() => {}
-                _ => *book = Some(Book::new(&wallet, made_here)),
+            let _ = self.edit_book_raw(|book| {
+                match book {
+                    Some(b) if b.needs_migration(&wallet) => b.migrate_from_1(&reserved),
+                    Some(b) if b.wallet == wallet && b.valid() => {}
+                    _ => *book = Some(Book::new(&wallet, made_here)),
+                }
+                if let Some(book) = book {
+                    for chain in &mut book.chains {
+                        // Older scans could leave a watermark on a used index without proving it empty.
+                        chain.checked.retain(|index, _| !chain.used.contains(index));
+                    }
+                }
             });
         }
         Ok(())
@@ -1688,6 +1696,7 @@ async fn pq2_overview(
             }
         }
         if !emptied.is_empty() {
+            let Ok(_book_op) = state.book_ops.try_lock() else { continue };
             let _commit = guard(&state.commit_ops);
             if payments_settled(state) {
                 let saved = state.edit_book_of(&bound.wallet, bound.generation, |b| {
@@ -1869,6 +1878,7 @@ async fn v2_overview(
                 }
             }
             if !emptied.is_empty() {
+                let Ok(_book_op) = state.v2_book_ops.try_lock() else { continue };
                 let _commit = guard(&state.commit_ops);
                 if payments_settled(state) {
                     let saved = state.edit_v2_book_with_session(bound, |session, book| {
@@ -1964,15 +1974,19 @@ async fn overview_of(state: &AppState) -> Res<Overview> {
 /// For each group of k addresses with the same start and from, a check makes ceil(k/20) history walks, each
 /// covering ceil((tip - from + 1)/10,000) ranges in requests of at most 12 ranges.
 /// A recovery batch makes one walk of ceil((tip - start + 1)/10,000) ranges and one coin batch.
-/// Partial answers and Retry-After can add requests to a walk.
+/// These counts assume answers cover their whole piece. Each partial answer adds one request
+/// to resume from its to + 1, and at most one more range. Retry-After can add requests.
 /// A version 2 plan asks ceil(o/20) batches for watched addresses of spendable templates,
 /// ceil(c/20) for other version 2 addresses without a recent answer (all of them while a
 /// version 2 payment is in the mempool), and ceil(x/20) for fixed and pq2 cache misses.
 /// Its confirmation asks for all n watched addresses afresh, in ceil(n/20) batches.
 /// A fixed or pq2 plan asks one batch for its paying address and ceil(x/20) batches for
 /// other watched cache misses. Confirmation asks for those same addresses afresh.
-/// Recent answers last SEEN_FOR. An emptied address has no recent refresh answer, so a payment
-/// fetches its coins unless a recent payment lookup already did.
+/// A payment can use an answer within SEEN_FOR for any address eligible for reuse, including
+/// an emptied address answered during recovery. In a version 2 plan, addresses of spendable
+/// version 2 templates are always asked afresh, as are all version 2 addresses while an earlier
+/// version 2 payment is recorded in the mempool. Confirmation rechecks and drills ask all
+/// their addresses afresh.
 async fn overview_with_clock(state: &AppState, clock: impl Fn() -> Instant) -> Res<Overview> {
     let mut listed = HashMap::new();
     let snapshot = state.snapshot()?;
@@ -2458,12 +2472,21 @@ fn with_pq2_history<R>(state: &AppState, bound: &Bound, work: impl FnOnce(&mut H
 async fn check_reserved(
     state: &AppState, bound: &Bound, tip: u32, flags: &mut Flags, clock: &impl Fn() -> Instant,
 ) -> Res<bool> {
-    let book = state.edit_book_of(&bound.wallet, bound.generation, |b| b.clone())?;
-    let entries = pq2_history_entries(&book, tip);
-    if !with_pq2_history(state, bound, |check| check.due(clock(), &entries, history_always_due(state)))? {
-        return with_pq2_history(state, bound, |check| check.complete(&entries));
+    let read_book = || state.edit_book_of(&bound.wallet, bound.generation, |b| b.clone());
+    let inspect = |entries: &[_]| with_pq2_history(state, bound, |check| {
+        (check.due(clock(), entries, history_always_due(state)), check.complete(entries))
+    });
+    let (due, complete) = inspect(&pq2_history_entries(&read_book()?, tip))?;
+    if !due {
+        return Ok(complete);
     }
     let Ok(_book_op) = state.book_ops.try_lock() else { return Ok(false) };
+    let book = read_book()?;
+    let entries = pq2_history_entries(&book, tip);
+    let (due, complete) = inspect(&entries)?;
+    if !due {
+        return Ok(complete);
+    }
     let start = crate::net::network().h4t;
     let mut by_start: BTreeMap<u32, Vec<(u32, u32, String)>> = BTreeMap::new();
     let mut complete = true;
@@ -2727,16 +2750,29 @@ fn v2_history_entries(book: &V2Book, tip: u32) -> Vec<(V2Index, Option<u32>)> {
 }
 
 async fn check_v2_reserved(state: &AppState, bound: &V2Bound, tip: u32, clock: &impl Fn() -> Instant) -> Res<bool> {
-    let book = match state.edit_v2_book_of(bound, |b| b.clone()) {
-        Ok(book) => book,
-        Err(f) if f.code == "v2_book_unavailable" => return Ok(false),
-        Err(f) => return Err(f),
+    let read_book = || match state.edit_v2_book_of(bound, |b| b.clone()) {
+        Ok(book) => Ok(Some(book)),
+        Err(f) if f.code == "v2_book_unavailable" => Ok(None),
+        Err(f) => Err(f),
     };
-    let entries = v2_history_entries(&book, tip);
-    if !state.with_v2_session(bound, |s| Ok(s.v2_history_check.due(clock(), &entries, history_always_due(state))))? {
-        return state.with_v2_session(bound, |s| Ok(s.v2_history_check.complete(&entries)));
+    let inspect = |book: &V2Book| {
+        let entries = v2_history_entries(book, tip);
+        state.with_v2_session(bound, |s| {
+            let check = &s.v2_history_check;
+            Ok((check.due(clock(), &entries, history_always_due(state)), check.complete(&entries)))
+        })
+    };
+    let Some(book) = read_book()? else { return Ok(false) };
+    let (due, complete) = inspect(&book)?;
+    if !due {
+        return Ok(complete);
     }
     let Ok(_book_op) = state.v2_book_ops.try_lock() else { return Ok(false) };
+    let Some(book) = read_book()? else { return Ok(false) };
+    let (due, complete) = inspect(&book)?;
+    if !due {
+        return Ok(complete);
+    }
     let mut by_height: BTreeMap<(u32, u32), Vec<V2BookAddress>> = BTreeMap::new();
     let mut lowered = Vec::new();
     let mut complete = true;
@@ -4457,32 +4493,35 @@ impl<'a> CoinLookup<'a> {
     }
 
     async fn coins_for(&self, addresses: &[&str], seen: Option<&SeenCoins>, flags: &mut Flags) -> Res<Vec<Coins>> {
-        let recent = |address: &str| seen.and_then(|seen| {
+        let mut entries: Vec<_> = addresses.iter().map(|&address| seen.and_then(|seen| {
             guard(seen).get(address).filter(|(at, _)| at.elapsed() <= SEEN_FOR)
-                .map(|(_, answer)| Answer { value: answer.value.clone(), flags: answer.flags })
-        });
-        let mut entries = Vec::with_capacity(addresses.len());
-        let mut missing = Vec::new();
-        for &address in addresses {
-            let answer = recent(address);
-            if let Some(answer) = &answer {
+                .map(|(at, answer)| (Some(*at), Answer { value: answer.value.clone(), flags: answer.flags }))
+        })).collect();
+
+        loop {
+            let now = Instant::now();
+            let missing: Vec<_> = entries.iter().enumerate().filter_map(|(index, entry)| {
+                entry.as_ref().is_none_or(|(at, _)| at.is_some_and(|at| now.duration_since(at) > SEEN_FOR))
+                    .then_some(index)
+            }).collect();
+            if missing.is_empty() {
+                break;
+            }
+            for part in missing.chunks(crate::api::MAX_COIN_ADDRESSES) {
+                let asked: Vec<_> = part.iter().map(|&i| addresses[i].to_string()).collect();
+                for (&i, answer) in part.iter().zip(self.fresh(&asked).await?) {
+                    entries[i] = Some((None, Answer { value: answer.value?, flags: answer.flags }));
+                }
+            }
+        }
+
+        addresses.iter().zip(entries).map(|(&address, entry)| {
+            let (at, answer) = entry.expect("one answer per address");
+            if at.is_some() {
                 crate::api::check_coin_addresses(&mut guard(&self.listed), address, &answer.value)?;
-            } else {
-                missing.push(address.to_string());
             }
-            entries.push(answer);
-        }
-        let mut fresh = Vec::with_capacity(missing.len());
-        for part in missing.chunks(crate::api::MAX_COIN_ADDRESSES) {
-            for answer in self.fresh(part).await? {
-                fresh.push(flags.take(answer)?);
-            }
-        }
-        let mut fresh = fresh.into_iter();
-        Ok(entries.into_iter().map(|answer| match answer {
-            Some(answer) => flags.take(answer),
-            None => fresh.next().expect("one answer per address"),
-        }).collect())
+            Ok(flags.take(answer))
+        }).collect()
     }
 
     /// Include pending coins of all other watched addresses. Planning may reuse a recent lookup.
@@ -8043,6 +8082,186 @@ mod pq2_tests {
 
     fn pq2_address(w: &Wallet, chain: u32, index: u32) -> String {
         w.state.pq2_template(chain, index).unwrap().address
+    }
+
+    #[test]
+    fn conflicting_amounts_keep_outpoint_ownership_across_fresh_and_recent_batches() {
+        let tip = H4T + 100;
+        let w = wallet("amount-ownership", words(0x30), true, m4_state(tip, false));
+        let (first, second, _) = w.state.templates().unwrap();
+        let first = first.address;
+        let second = second.address;
+        let coin = utxo('a', 0, 1000, tip);
+        guard(&w.net.utxos).extend([(first.clone(), vec![coin.clone()]), (second.clone(), vec![coin.clone()])]);
+        *guard(&w.net.utxos_b) = Some(HashMap::from([
+            (first.clone(), vec![utxo('a', 0, 2000, tip)]), (second.clone(), vec![coin]),
+        ]));
+        let snapshot = w.state.snapshot().unwrap();
+        let lookup = CoinLookup::payment(&w.state, &snapshot);
+        let answer = block(lookup.coins(&first, None, &mut Flags::default())).unwrap();
+        assert!(!anything_paid(&answer));
+        assert_eq!(block(lookup.coins(&second, None, &mut Flags::default())).unwrap_err().code, "malformed");
+
+        let lookup = CoinLookup::payment(&w.state, &snapshot);
+        guard(&w.net.asked).clear();
+        let answer = block(lookup.coins_for(&[&first, &second], Some(&w.state.seen_coins), &mut Flags::default()));
+        assert_eq!(answer.unwrap_err().code, "malformed");
+        assert_eq!(*guard(&w.net.asked), vec![second.clone(), second]);
+    }
+
+    #[test]
+    fn unreadable_incoming_amount_keeps_outpoint_ownership_across_batches() {
+        let tip = H4T + 100;
+        let w = wallet("incoming-ownership", words(0x2f), true, m4_state(tip, false));
+        let (first, second, _) = w.state.templates().unwrap();
+        guard(&w.net.incoming).insert(first.address.clone(), vec![json!({
+            "txid": "a".repeat(64), "vout": 0, "sats": "bad",
+        })]);
+        guard(&w.net.utxos).insert(second.address.clone(), vec![utxo('a', 0, 1000, tip)]);
+        let mut listed = HashMap::new();
+        let generation = w.state.generation();
+        let (_, entries) = block(fetch_coins(&w.state, generation, &[first.address], &mut listed, || Ok(()))).unwrap();
+        let coins = entries[0].value.as_ref().unwrap();
+        assert!(coins.incoming.is_empty() && !coins.incoming_complete);
+        let answer = block(fetch_coins(&w.state, generation, &[second.address], &mut listed, || Ok(())));
+        assert_eq!(answer.unwrap_err().code, "malformed");
+    }
+
+    #[test]
+    fn a_recent_reply_that_expires_during_a_batch_is_fetched_again() {
+        let tip = H4T + 100;
+        let w = wallet("cache-expires", words(0x2e), true, m4_state(tip, false));
+        let (recent, missing, _) = w.state.templates().unwrap();
+        let recent = recent.address;
+        let missing = missing.address;
+        guard(&w.net.utxos).insert(recent.clone(), vec![utxo('a', 0, 1500, tip)]);
+        let snapshot = w.state.snapshot().unwrap();
+        let lookup = CoinLookup::payment(&w.state, &snapshot);
+        let expiry = Instant::now() + Duration::from_secs(1);
+        guard(&w.state.seen_coins).insert(recent.clone(), (expiry - SEEN_FOR, Answer {
+            value: Coins::default(),
+            flags: Flags { disagree: true, ..Flags::default() },
+        }));
+        let asked = w.net.asked.clone();
+        let first = missing.clone();
+        let mut waited = false;
+        *guard(&w.state.after_network_answer) = Some(Box::new(move |_| {
+            if !waited {
+                waited = true;
+                assert_eq!(*guard(&asked), vec![first.clone(), first.clone()]);
+                std::thread::sleep(expiry.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
+            }
+        }));
+        let mut flags = Flags::default();
+        let coins = block(lookup.coins_for(&[&recent, &missing], Some(&w.state.seen_coins), &mut flags)).unwrap();
+        assert_eq!(coins[0].spendable.first().map(|coin| coin.sats), Some(1500));
+        assert_eq!(flags, Flags::default());
+        assert_eq!(*guard(&w.net.asked), vec![missing.clone(), missing, recent.clone(), recent]);
+    }
+
+    #[test]
+    fn opening_a_wallet_clears_only_used_pq2_watermarks() {
+        let tip = H4T + 100;
+        let secret = words(0x2d);
+        let w = wallet("old-pq2-watermarks", secret.clone(), true, m4_state(tip, false));
+        set_active(&w, 1, 1);
+        let pq2 = pq2_address(&w, RECEIVE_CHAIN, 0);
+        w.state.edit_book(|b| {
+            let chain = &mut b.chains[0];
+            assert!(chain.mark_used(0, &pq2));
+            chain.scanned_to(2);
+            chain.checked.extend([(0, tip), (1, tip - 1)]);
+        }).unwrap();
+        let bound = w.state.v2_bound().unwrap();
+        let v2 = w.state.v2_tree_of(&bound, V2Template::C0Pq2, RECEIVE_CHAIN, 0).unwrap().address;
+        let before = w.state.edit_v2_book_of(&bound, |b| {
+            let chain = &mut b.template_mut(V2Template::C0Pq2).chains[0];
+            assert!(chain.mark_used(0, &v2));
+            chain.checked.insert(0, tip);
+            b.clone()
+        }).unwrap();
+
+        w.state.lock();
+        w.state.open_session(&secret, w.state.generation(), false).unwrap();
+        let pq2_book = w.state.book().unwrap();
+        assert_eq!(pq2_book.chains[0].active(), vec![0]);
+        assert_eq!(pq2_book.chains[0].checked.get(&1), Some(&(tip - 1)));
+        let bound = w.state.v2_bound().unwrap();
+        let after = w.state.edit_v2_book_of(&bound, |b| b.clone()).unwrap();
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn overview_leaves_empty_addresses_active_while_their_books_are_busy() {
+        let tip = H4T + 100;
+        let w = wallet("empty-busy-books", words(0x2c), true, m4_state(tip, false));
+        set_active(&w, 1, 1);
+        let pq2 = pq2_address(&w, RECEIVE_CHAIN, 0);
+        w.state.edit_book(|b| assert!(b.chains[0].mark_used(0, &pq2))).unwrap();
+        let bound = w.state.v2_bound().unwrap();
+        let v2 = w.state.v2_tree_of(&bound, V2Template::C0Pq2, RECEIVE_CHAIN, 0).unwrap().address;
+        w.state.edit_v2_book_of(&bound, |b| {
+            assert!(b.template_mut(V2Template::C0Pq2).chains[0].mark_used(0, &v2));
+        }).unwrap();
+        {
+            let _pq2_op = w.state.book_ops.try_lock().unwrap();
+            let _v2_op = w.state.v2_book_ops.try_lock().unwrap();
+            block(overview_of(&w.state)).unwrap();
+            assert!(!w.state.book().unwrap().chains[0].is_emptied(0));
+            assert!(!w.state.edit_v2_book_of(&bound, |b| b.template(V2Template::C0Pq2).chains[0].is_emptied(0)).unwrap());
+        }
+        guard(&w.net.asked).clear();
+        block(overview_of(&w.state)).unwrap();
+        let asked = guard(&w.net.asked);
+        assert!(asked.contains(&pq2) && asked.contains(&v2));
+        assert!(w.state.book().unwrap().chains[0].is_emptied(0));
+        assert!(w.state.edit_v2_book_of(&bound, |b| b.template(V2Template::C0Pq2).chains[0].is_emptied(0)).unwrap());
+    }
+
+    #[test]
+    fn history_checks_skip_work_that_became_covered_before_the_book_lock() {
+        let tip = H4T + 100;
+        let mut w = wallet("history-covered-before-lock", words(0x2b), true, m4_state(tip, false));
+        w.state.history_always_due = false;
+        let snapshot = w.state.snapshot().unwrap();
+        let pq2 = snapshot.bound.as_ref().unwrap();
+        let now = Instant::now();
+        w.state.edit_book(|b| b.chains[0].issued = 1).unwrap();
+        w.state.edit_v2_book_of(&snapshot.v2, |b| b.template_mut(V2Template::C0Pq2).chains[0].issued = 1).unwrap();
+        assert!(block(check_reserved(&w.state, pq2, tip, &mut Flags::default(), &|| now)).unwrap());
+        assert!(block(check_v2_reserved(&w.state, &snapshot.v2, tip, &|| now)).unwrap());
+
+        for v2 in [false, true] {
+            let update = |height| {
+                let change = |chain: &mut crate::pq2::ChainBook| match height {
+                    Some(height) => { chain.checked.insert(0, height); }
+                    None => { chain.checked.remove(&0); }
+                };
+                if v2 {
+                    w.state.edit_v2_book_raw(|b| change(&mut b.as_mut().unwrap().template_mut(V2Template::C0Pq2).chains[0])).unwrap();
+                } else {
+                    w.state.edit_book_raw(|b| change(&mut b.as_mut().unwrap().chains[0])).unwrap();
+                }
+            };
+            update(None);
+            let restored = AtomicBool::new(false);
+            let clock = || {
+                if !restored.swap(true, Ordering::SeqCst) {
+                    // The first read saw a missing watermark. Another check's save is visible by the time
+                    // the operation lock is acquired.
+                    update(Some(tip));
+                }
+                now
+            };
+            let before = request_counts(&w.net, false).1;
+            let complete = if v2 {
+                block(check_v2_reserved(&w.state, &snapshot.v2, tip, &clock))
+            } else {
+                block(check_reserved(&w.state, pq2, tip, &mut Flags::default(), &clock))
+            };
+            assert!(complete.unwrap());
+            assert_eq!(request_counts(&w.net, false).1, before);
+        }
     }
 
     fn request_counts(net: &Net, second: bool) -> (usize, usize, usize) {
