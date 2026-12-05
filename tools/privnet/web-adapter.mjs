@@ -89,7 +89,7 @@ export async function open(options) {
   if (resolve(net.sites?.A || '') !== tree) await restartServer(tree);
   else await settled();
   return {
-    walletUrl, h5: net.h5, v2FirstHeight: net.v2_first_height, deployedLimits: false,
+    walletUrl, h5: net.h5, v2FirstHeight: net.v2_first_height, deployedLimits: net.deployed_limits ?? false,
     tip,
     async pay(address, sats, confirm) {
       if (typeof sats !== 'bigint' || sats <= 0n || sats > 2100000000000000n) throw new Error('Invalid amount');

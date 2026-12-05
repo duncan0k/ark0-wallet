@@ -137,3 +137,37 @@ test('adapter maps every method and waits for the wallet view', async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test('deployedLimits follows network.json', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'privnet-adapter-limits-'));
+  const previous = process.env.PRIVNET_DIR;
+  process.env.PRIVNET_DIR = root;
+  try {
+    const tree = join(root, 'site');
+    await mkdir(join(tree, 'ark0web/static'), { recursive: true });
+    await writeFile(join(tree, 'ark0web/static/wallet.js'), 'bundle');
+    await writeFile(join(tree, '.privnet-prepared.json'), JSON.stringify({
+      network: { signet_challenge: '51', h5: 300, v2_first_height: 160 },
+      bundles: { 'wallet.js': createHash('sha256').update('bundle').digest('hex') },
+    }));
+    const net = { m5: true, challenge: '51', h5: 300, v2_first_height: 160, sites: { A: tree } };
+    const options = {
+      tree,
+      run: async args => {
+        assert.deepEqual(args, ['cli', 'n1', 'getblockchaininfo']);
+        return { blocks: 290, bestblockhash: 'tip' };
+      },
+      request: async () => ({ status: 200, json: async () => ({
+        blocks: 290, tripwire: { tip_height: 290, tip_hash: 'tip' },
+      }) }),
+    };
+    for (const deployed_limits of [undefined, false, true]) {
+      await writeFile(join(root, 'network.json'), JSON.stringify({ ...net, deployed_limits }));
+      assert.equal((await open(options)).deployedLimits, deployed_limits ?? false);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PRIVNET_DIR;
+    else process.env.PRIVNET_DIR = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});

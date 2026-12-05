@@ -23,6 +23,8 @@
 //! valid key; the ML-DSA-44 key is KeyGen on HMAC-SHA256 keyed with `ark0-wallet v1 mldsa44` over the seed.
 //! The mixed address shares both keys with the Schnorr and ML-DSA-44 addresses. The web's SLH1 address
 //! has its own SLH-DSA-SHA2-128s key. A backup code has no pq2: its version 1 derivation has no index.
+//!
+//! A secret returned or moved by value can leave copies on the stack that are not wiped.
 use crate::p2mr::{Kind, Template, MLDSA44_CONTEXT, SLHDSA128S_CONTEXT};
 use crate::{mldsa, slhdsa};
 use hmac::{Hmac, KeyInit, Mac};

@@ -25,7 +25,6 @@ use std::collections::HashSet;
 /// Blocks past an activation height before its addresses are handed out: room for a reorganization.
 pub const MARGIN: u32 = 6;
 /// An nLockTime below this value is a block height; from this value on it is a time.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 // Bound each tripwire group before reading an API list.
 const MAX_TRIPWIRES: usize = 16;
@@ -267,7 +266,6 @@ pub enum ChainProblem {
 }
 
 /// Why a transaction creating an e4-hybrid3 output cannot get a height lock time.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum E4LockTimeError {
     /// No e4-hybrid3 output may be made under the current chain state.
@@ -304,7 +302,7 @@ fn is_hex64(s: &str) -> bool {
 
 fn is_outpoint(s: &str) -> bool {
     match s.split_once(':') {
-        Some((txid, vout)) => is_hex64(txid) && !vout.is_empty() && vout.len() <= 6 && vout.bytes().all(|b| b.is_ascii_digit()) && (vout == "0" || !vout.starts_with('0')),
+        Some((txid, vout)) => is_hex64(txid) && vout.parse::<u32>().is_ok_and(|n| n.to_string() == vout),
         None => false,
     }
 }
@@ -607,7 +605,6 @@ impl Chain {
     }
 
     /// The receiving and change template for version 2, recomputed from the current chain.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn v2_template(&self) -> Option<&'static str> {
         if self.e4_allowed {
             Some("e4-hybrid3")
@@ -621,7 +618,6 @@ impl Chain {
     /// Height nLockTime for any transaction creating an e4-hybrid3 output, change included: the higher
     /// of the existing funding lock time and H5. Refuses a closed gate or a lock time consensus reads
     /// as a time. A caller must handle the error and recheck this gate when confirming the spend.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn e4_lock_time(&self, creates_pq2: bool) -> Result<u32, E4LockTimeError> {
         if !self.e4_allowed {
             return Err(E4LockTimeError::Closed);
@@ -635,7 +631,6 @@ impl Chain {
     }
 
     /// The permitted e4-hybrid3 leaves in witness-size order; an unknown state leaves SLH-DSA alone.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn e4_spend_paths(&self) -> Vec<Path> {
         let mut paths = Vec::new();
         if let (Some(ec), Some(mldsa)) = (self.standing_ec_disabled, self.standing_mldsa_disabled) {
@@ -647,7 +642,6 @@ impl Chain {
     }
 
     /// Status of a verified e4-hybrid3 output at its confirmation height, or unconfirmed (None).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn e4_status(&self, height: Option<u32>) -> Option<Pq2Status> {
         let h5 = self.standing_height?;
         Some(match height {
@@ -895,9 +889,53 @@ pub(crate) mod tests {
                 let mut bad = s.clone();
                 bad["tripwire"]["standing"][group][index]["outpoint"] = json!(pin.outpoint.to_ascii_uppercase());
                 assert_standing_unknown(&check_with(&bad, &net).unwrap());
-                // The M3 and lattice reader's six-digit index limit remains unchanged.
-                assert!(!is_outpoint(pin.outpoint));
+                // The M3 and lattice readers accept the same canonical indices.
+                assert!(is_outpoint(pin.outpoint));
             }
+        }
+    }
+
+    #[test]
+    fn m3_and_lattice_outpoints_require_canonical_u32_indices() {
+        let net = Network {
+            lattice_tripwires: &[
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:1000000",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:4294967295",
+            ],
+            ..crate::net::RELEASE
+        };
+        let tip = H4T + MARGIN;
+        let mut s = m5_state_with(tip, &net);
+        s["tripwire"]["tripwires"] = s["tripwire"]["lattice"]["tripwires"].clone();
+        s["tripwire"]["ec_disabled_next_block"] = json!(false);
+        assert!(tripwire_state(&s["tripwire"]).is_some());
+        assert!(lattice_state(&s["tripwire"]["lattice"], tip, &net).is_some());
+        // Pin the malformed value too, so a mismatch cannot explain the lattice rejection.
+        const BAD_PINS: [&[&str]; 4] = [
+            &[
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:01",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:4294967295",
+            ],
+            &[
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:+1",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:4294967295",
+            ],
+            &[
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:4294967296",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:4294967295",
+            ],
+            &[
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:4294967295",
+            ],
+        ];
+        for pins in BAD_PINS {
+            let outpoint = pins[0];
+            let bad_net = Network { lattice_tripwires: pins, ..net };
+            s["tripwire"]["tripwires"][0]["outpoint"] = json!(outpoint);
+            s["tripwire"]["lattice"]["tripwires"][0]["outpoint"] = json!(outpoint);
+            assert!(tripwire_state(&s["tripwire"]).is_none(), "{outpoint}");
+            assert!(lattice_state(&s["tripwire"]["lattice"], tip, &bad_net).is_none(), "{outpoint}");
         }
     }
 

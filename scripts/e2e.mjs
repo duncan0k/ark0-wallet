@@ -91,14 +91,13 @@ async function screenshot(name) {
   console.log(`screenshot ${file}`);
 }
 
-/** Clicks the first visible button whose text contains `text`. */
-async function click(text) {
-  const ok = await waitFor(
-    `const t = arguments[0];
-     const b = [...document.querySelectorAll('button')].find((x) => x.offsetParent !== null && !x.disabled && x.textContent.includes(t));
-     if (b) { b.click(); return true; } return false;`,
-    `a button "${text}"`, 30000, text);
-  return ok;
+async function click(selector) {
+  await waitFor(
+    `const button = document.querySelector(arguments[0]);
+     if (!button || button.disabled) return false;
+     button.click();
+     return true;`,
+    selector, 30000, selector);
 }
 
 /** Sets an input's value the way typing does (Preact listens to input events). */
@@ -158,30 +157,42 @@ try {
   step('overview', `addresses shown: ${addresses.length}`);
   await screenshot('overview');
 
-  for (const [i, name] of ['send', 'receive', 'activity', 'drill', 'settings'].entries()) {
-    await js(`document.querySelectorAll('.nav-item')[arguments[0]].click(); return true`, i + 1);
-    await sleep(900);
-    if (name === 'receive') await waitFor(`return document.querySelector('.qr-svg svg') !== null || document.querySelector('.notice') !== null`, 'the QR code', 20000);
+  for (const name of ['send', 'receive', 'activity', 'drill', 'settings']) {
+    const nav = `[data-screen="${name}"]`;
+    await click(nav);
+    await waitFor(`return !!document.querySelector(arguments[0])`, name, 15000, `${nav}[aria-current="page"]`);
+    if (name === 'receive') {
+      await waitFor(`return !!document.querySelector('#current-receiving')`, 'the receive card');
+      const qr = '#current-receiving .qr-svg svg';
+      if (await text(`document.querySelector('#new-receiving') !== null`)) {
+        await click('#new-receiving');
+        await waitFor(
+          `return !!document.querySelector(arguments[0]) && !!document.querySelector('#current-receiving [data-receiving-address]')`,
+          'the current receiving address and QR code', 60000, qr).catch(() => false);
+      }
+      const hasQr = await js(`return !!document.querySelector(arguments[0])`, qr);
+      step('receive-qr', hasQr ? 'shown' : 'missing');
+    }
     await screenshot(name);
   }
 
   // The self-test from the settings.
-  await js(`document.querySelector('.card-actions button').click(); return true`);
+  await click('.card-actions button');
   await waitFor(`return document.querySelector('.selftest .notice') !== null`, 'the self-test report', 60000);
   const selftestOk = await text(`document.querySelector('.selftest .notice').classList.contains('notice-good')`);
   step('selftest', selftestOk ? 'pass' : 'fail');
   await screenshot('settings-selftest');
 
   // A send form with a bad address and a review that cannot be planned without coins.
-  await js(`document.querySelectorAll('.nav-item')[1].click(); return true`);
-  await sleep(600);
+  await click('[data-screen="send"]');
+  await waitFor(`return !!document.querySelector('[data-screen="send"][aria-current="page"]')`, 'the send screen');
   const canSend = await text(`document.querySelector('#to') !== null`);
   if (canSend) {
     await type('#to', 'tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsy');
     await type('#amount', '0.001');
-    await js(`[...document.querySelectorAll('.btn-primary')].pop().click(); return true`);
-    await waitFor(`return document.querySelector('.form-card .notice-bad') !== null`, 'the address error');
-    step('send-validation', await text(`document.querySelector('.form-card .notice-bad').textContent`));
+    await click('#plan-payment');
+    await waitFor(`return document.querySelector('#send-error') !== null`, 'the address error');
+    step('send-validation', await text(`document.querySelector('#send-error').textContent`));
     await screenshot('send-error');
   }
 

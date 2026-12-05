@@ -6,7 +6,7 @@ the wallet's command layer; each answer, and the nodes' answers, go to $PRIVNET_
 $PRIVNET_DIR/evidence/results.json.
 
     checks.py all            every check, in order, on a network fresh from `privnet.py setup`
-    checks.py <n> ...        only these (they expect the network as the checks before them leave it)
+    checks.py <name> ...     numbered M4 checks or m1 through m11 on M5, in the requested order
 
 Environment: as privnet.py, and PRIVNET_WALLET_SRC (the wallet's src-tauri directory).
 """
@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -236,8 +237,14 @@ def check7():
            pq2=pq2(overview), address=address)
 
 
-def wait_sites(height):
+def wait_sites(height, deployed_limits=False, block_hash=None):
     """Until sites A and B report this tip: the site keeps its view of the node for five seconds."""
+    if deployed_limits or block_hash is not None:
+        def matches(status, body):
+            return (status == 200 and body.get("blocks") == height
+                    and (block_hash is None or ((body.get("tripwire") or {}).get("tip_hash") == block_hash
+                         and (body.get("tripwire") or {}).get("tip_height") == height)))
+        return poll_sites("AB", matches, deployed_limits)
     for _ in range(200):
         blocks = []
         for site in "AB":
@@ -341,15 +348,546 @@ def check9():
 CHECKS = {"10": check10, "1": check1, "3": check3, "2": check2, "9": check9, "4": check4, "5": check5, "6": check6, "6b": check6b, "7": check7, "8": check8}
 
 
+C0, E2, E4 = "c0-pq2", "e2-pq2", "e4-hybrid3"
+ML, SLH = "mldsa44", "slhdsa128s"
+PAIRED_NODES = ("n1", "n2")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def poll_sites(sites, matches, deployed_limits):
+    deadline = time.monotonic() + (60 if deployed_limits else 20)
+    replies = {}
+    while time.monotonic() < deadline:
+        replies = {}
+        for site in sites:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            url = f"http://127.0.0.1:{privnet.SITES[site][1]}/api/state"
+            reply = subprocess.run(["curl", "-s", "--max-time", str(min(5, remaining)), "-w", "\\n%{http_code}", url],
+                                   capture_output=True, text=True)
+            raw, _, status = reply.stdout.rpartition("\n")
+            try:
+                body = json.loads(raw)
+            except ValueError:
+                body = None
+            replies[site] = {"status": int(status) if status.isdigit() else 0,
+                             "body": body if isinstance(body, dict) else {}}
+        if len(replies) == len(sites) and all(matches(**reply) for reply in replies.values()):
+            return replies
+        time.sleep(min(1 if deployed_limits else 0.1, max(0, deadline - time.monotonic())))
+    raise ValueError(f"sites {sites} did not reach the requested state; last replies: {replies}")
+
+
+def m5_tip(net, facts, label, height):
+    facts[label] = {"nodes": {n: cli(n, "getblockcount") for n in privnet.NODES}}
+    require(all(t == height for t in facts[label]["nodes"].values()), f"{label}: expected tip {height}")
+    block_hash = cli("n1", "getbestblockhash")
+    facts[label]["sites"] = wait_sites(height, net.get("deployed_limits", False), block_hash)
+
+
+def m5_step(facts, label, name, **args):
+    facts[label] = step(name, label, **args)
+    return facts[label]
+
+
+def m5_overview(facts, label, template=None, blocked=None, height=None, **args):
+    view = m5_step(facts, label, "overview", **args)["ok"]
+    require(view["problem"] is None, f"{label}: wallet's overview has a problem")
+    if template is not None:
+        require(view["v2"]["template"] == template, f"{label}: expected template {template}")
+    if blocked is not None:
+        require(view["v2"]["e4_blocked"] in blocked, f"{label}: expected e4_blocked in {blocked}")
+    if height is not None:
+        require(view["chain"]["tip"] == height, f"{label}: expected wallet tip {height}")
+    return view
+
+
+def m5_address(facts, label, template, **args):
+    address = m5_step(facts, label, "v2_address", **args)["address"]["ok"]
+    require(address["template"] == template and bool(address["address"]), f"{label}: expected a {template} address")
+    return address["address"]
+
+
+def tx_outpoint(output):
+    return (output["txid"], output["vout"])
+
+
+def m5_fund(facts, label, address, amount, count=1):
+    payments = []
+    facts[label] = payments
+    for _ in range(count):
+        txid = privnet.pay(address, amount)
+        tx = cli("n1", "getrawtransaction", txid, 1)
+        outputs = [out for out in tx["vout"] if out["scriptPubKey"].get("address") == address]
+        require(len(outputs) == 1 and all(item["txid"] != txid for item in payments),
+                f"{label}: expected a separate transaction paying {address}")
+        output = outputs[0]
+        sats = round(output["value"] * 100_000_000)
+        require(sats == round(float(amount) * 100_000_000), f"{label}: incorrect funding amount")
+        payments.append({"txid": txid, "vout": output["n"], "sats": sats, "address": address})
+    return payments
+
+
+def m5_confirmed(facts, label, txids):
+    confirmations_by_txid = {txid: {n: confirmations(n, txid) for n in PAIRED_NODES} for txid in txids}
+    facts[label] = confirmations_by_txid
+    require(confirmations_by_txid and all(c == 1 for nodes in confirmations_by_txid.values() for c in nodes.values()),
+            f"{label}: expected one confirmation on both nodes")
+
+
+def m5_mine_payments(facts, label, payments):
+    facts[f"{label}-height"] = mine(1)
+    m5_confirmed(facts, f"{label}-confirmations", [p["txid"] for p in payments])
+
+
+def m5_confirm(facts, label, send):
+    result = send["ok"]
+    txid = result["txid"]
+    require(bool(txid) and result["result"]["kind"] == "sent" and result["result"]["txid"] == txid,
+            f"{label}: wallet did not report the transaction sent")
+    previous_tip = tip()
+    facts[f"{label}-height"] = mine(1)
+    require(facts[f"{label}-height"] == previous_tip + 1, f"{label}: expected one new block")
+    m5_confirmed(facts, f"{label}-confirmations", [txid])
+    tx = cli("n1", "getrawtransaction", txid, 1)
+    facts[f"{label}-transaction"] = tx
+    return tx
+
+
+def input_outpoints(tx):
+    return {tx_outpoint(coin) for coin in tx["vin"]}
+
+
+def v2_coins(view):
+    return {template: {tx_outpoint(coin): coin["sats"] for address in book["addresses"]
+                       for coin in address["coins"] if coin["height"] is not None}
+            for template, book in view["v2"]["templates"].items()}
+
+
+def plan_inputs(plan):
+    inputs = plan["v2"]["inputs"]
+    require(len(inputs) == plan["inputs"] and inputs, "plan must list all its inputs")
+    return inputs
+
+
+def check_leaves(plan, leaves):
+    inputs = plan_inputs(plan)
+    require(all(i["signature"] == leaves.get(i["template"]) for i in inputs), "plan has an unexpected input leaf")
+    return inputs
+
+
+def require_input(plan, template, signature, funding=None):
+    inputs = plan_inputs(plan)
+    require(any(i["template"] == template and i["signature"] == signature
+                and (funding is None or tx_outpoint(i["coin"]) == tx_outpoint(funding)) for i in inputs),
+            f"expected an input of {template} through {signature}")
+
+
+def m1(net, facts):
+    """Both c0-pq2 leaves work before the standing address gate."""
+    height = net["h5"] - 10
+    m5_tip(net, facts, "m1-start", height)
+    states = {n: cli(n, "gettripwireinfo") for n in PAIRED_NODES}
+    facts["m1-tripwires"] = states
+    for name, group, state in (("standing-0", "ec_tripwires", "unspent"),
+                               ("standing-1", "mldsa_tripwires", "unspent"),
+                               ("m3-drill", "tripwires", "missing"),
+                               ("lattice-drill", "tripwires", "missing")):
+        output = net["outputs"][name]
+        for info in states.values():
+            section = info["standing"] if name.startswith("standing") else info
+            if name == "lattice-drill":
+                section = info["lattice"]
+            require(any(o["outpoint"] == output["outpoint"] and o["state"] == state for o in section[group]),
+                    f"{name} must be {state} at setup")
+    m5_overview(facts, "m1-overview", C0, height=height)
+    address = m5_address(facts, "m1-address", C0)
+    coins = m5_fund(facts, "m1-funding", address, "0.003", 2)
+    m5_mine_payments(facts, "m1-funding", coins)
+    for leaf in (ML, SLH):
+        label = f"m1-{leaf}"
+        answer = m5_step(facts, label, "send", v2=True, to=node_address(), amount="0.001", only_slh=leaf == SLH)
+        plan = answer["plan"]
+        inputs = check_leaves(plan, {C0: leaf})
+        require(plan["send"] == 100_000 and plan["send"] < coins[0]["sats"]
+                and any(tx_outpoint(i["coin"]) in {tx_outpoint(c) for c in coins} for i in inputs),
+                f"{label}: expected a payment smaller than one funding coin")
+        require(plan["v2"]["only_slh"] is (leaf == SLH), f"{label}: expected the requested only_slh setting")
+        if leaf == ML:
+            require(plan["v2"]["change_template"] == C0 and plan["change"] > 0, "m1 requires c0-pq2 change")
+        tx = m5_confirm(facts, label, answer["send"])
+        require(input_outpoints(tx) == {tx_outpoint(i["coin"]) for i in inputs},
+                f"{label}: the mined payment must spend the planned inputs")
+    facts["m1-end"] = tip()
+    require(facts["m1-end"] < net["h5"] + MARGIN - 1, "m1 crossed the lower gate boundary")
+
+
+def m2(net, facts):
+    """Issuance switches from c0-pq2 to e4-hybrid3 at H5 + 6."""
+    opening = net["h5"] + MARGIN
+    mine_to(opening - 1)
+    m5_tip(net, facts, "m2-below-tip", opening - 1)
+    m5_address(facts, "m2-below-address", C0)
+    mine(1)
+    m5_tip(net, facts, "m2-open-tip", opening)
+    m5_overview(facts, "m2-open-overview", E4, height=opening)
+    address = m5_address(facts, "m2-open-address", E4)
+    coins = m5_fund(facts, "m2-funding", address, "0.03")
+    m5_mine_payments(facts, "m2-funding", coins)
+
+
+def m3(net, facts):
+    """A reorganization closes and reopens the gate and reconfirms the e4-hybrid3 coin."""
+    opening = net["h5"] + MARGIN
+    facts["m3-invalidated"] = privnet.on_every_node("invalidateblock", opening)
+    require(all(v["tip"] == opening - 1 for v in facts["m3-invalidated"].values()),
+            "invalidation must roll every node below the gate")
+    m5_tip(net, facts, "m3-below-tip", opening - 1)
+    m5_overview(facts, "m3-below-overview", C0, height=opening - 1)
+    m5_address(facts, "m3-below-address", C0)
+    mine(2)
+    m5_tip(net, facts, "m3-open-tip", opening + 1)
+    view = m5_overview(facts, "m3-open-overview", E4, height=opening + 1)
+    funding = RESULTS["m2"]["m2-funding"][0]
+    txid = funding["txid"]
+    facts["m3-confirmations"] = {n: confirmations(n, txid) for n in PAIRED_NODES}
+    require(all(isinstance(c, int) and c >= 1 for c in facts["m3-confirmations"].values())
+            and v2_coins(view)[E4].get(tx_outpoint(funding)) == funding["sats"],
+            "the same e4-hybrid3 coin must be confirmed and in the wallet overview")
+
+
+def m4(net, facts):
+    """An e4-hybrid3 input takes Schnorr and its change carries H5 as nLockTime."""
+    view = m5_overview(facts, "m4-overview", E4)
+    c0_value = view["v2"]["templates"][C0]["spendable"]
+    answer = m5_step(facts, "m4-send", "send", v2=True, amount="0.006", to=node_address())
+    plan = answer["plan"]
+    funding = RESULTS["m2"]["m2-funding"][0]
+    require(view["v2"]["complete"] and plan["send"] == 600_000 and plan["send"] > c0_value,
+            "m4 must need an e4-hybrid3 input")
+    check_leaves(plan, {C0: ML, E4: "schnorr"})
+    require_input(plan, E4, "schnorr", funding)
+    require(plan["v2"]["change_template"] == E4 and plan["change"] > 0, "m4 must create e4-hybrid3 change")
+    tx = m5_confirm(facts, "m4-send", answer["send"])
+    require(tx["locktime"] == net["h5"] and tx_outpoint(funding) in input_outpoints(tx),
+            "the mined transaction must spend the e4-hybrid3 coin with nLockTime H5")
+    require(any(o["scriptPubKey"].get("address") == plan["v2"]["change_address"] for o in tx["vout"]),
+            "the mined payment must contain the planned change output")
+
+
+def one_source(facts, label):
+    view = m5_overview(facts, f"{label}-overview", C0, blocked=("one_source",))
+    m5_address(facts, f"{label}-address", C0)
+    plan = m5_step(facts, f"{label}-plan", "plan", v2=True, amount="0.006", to=node_address())["ok"]
+    require(plan["send"] > view["v2"]["templates"][C0]["spendable"],
+            f"{label}: the payment must need an e4-hybrid3 coin")
+    check_leaves(plan, {C0: ML, E4: SLH})
+    require_input(plan, E4, SLH)
+
+
+def m5(net, facts):
+    """One source can spend e4-hybrid3 through SLH-DSA only, and an old source closes the gate."""
+    deployed = net.get("deployed_limits", False)
+    privnet.stop_sites("A")
+    try:
+        facts["m5-stopped-state"] = poll_sites("A", lambda status, body: status == 0, deployed)
+        one_source(facts, "m5-stopped")
+    finally:
+        privnet.start_sites(net, "A")
+    m5_overview(facts, "m5-started-overview", E4)
+    facts["m5-gate-fail"] = privnet.gate("fail-state")
+    try:
+        require(facts["m5-gate-fail"]["fail_state"] is True, "RPC gate did not switch to failure")
+        facts["m5-failed-state"] = poll_sites("A", lambda status, body: status == 503, deployed)
+        one_source(facts, "m5-gated")
+    finally:
+        facts["m5-gate-unfail"] = privnet.gate("unfail-state")
+    require(facts["m5-gate-unfail"]["fail_state"] is False, "RPC gate did not recover")
+    m5_tip(net, facts, "m5-recovered-tip", tip())
+    m5_overview(facts, "m5-recovered-overview", E4)
+    facts["m5-n3-tripwires"] = cli("n3", "gettripwireinfo")
+    require(facts["m5-n3-tripwires"].get("standing") is None, "site C's node must omit standing rules")
+    m5_overview(facts, "m5-ac-overview", C0, blocked=("source_not_upgraded", "not_listed"), config="wallet-ac.json")
+    m5_address(facts, "m5-ac-address", C0, config="wallet-ac.json")
+
+
+def m5_move(net, facts, label, kind, address, coins, template, leaf=None, **args):
+    answer = m5_step(facts, label, "move", confirm=True, address=address, **{"from": kind}, **args)
+    plan = answer["plan"]
+    expected = {tx_outpoint(coin) for coin in coins}
+    require(plan["from"] == kind and plan["move_to"]["template"] == template
+            and plan["inputs"] == len(expected) and plan["left"] == 0 and not plan["truncated"],
+            f"{label}: expected to move all confirmed inputs to {template}")
+    if leaf is not None:
+        require(plan["signature"] == leaf, f"{label}: expected {leaf}")
+    tx = m5_confirm(facts, label, answer["send"])
+    require(input_outpoints(tx) == expected, f"{label}: the move did not spend exactly the source coins")
+    if template == E4:
+        require(tx["locktime"] == net["h5"], f"{label}: expected nLockTime H5")
+    require(any(o["scriptPubKey"].get("address") == plan["to"] for o in tx["vout"]),
+            f"{label}: the move did not pay its planned address")
+
+
+def m6(net, facts):
+    """Moves empty the three fixed addresses and the old pq2 address into e4-hybrid3."""
+    view = m5_overview(facts, "m6-overview", E4)
+    accounts = {a["kind"]: a["address"] for a in view["accounts"]}
+    pq2_address = m5_step(facts, "m6-pq2-address", "address")["address"]["ok"]["address"]
+    funded = {}
+    for kind in ("schnorr", ML, "mixed", "pq2"):
+        address = pq2_address if kind == "pq2" else accounts[kind]
+        funded[kind] = m5_fund(facts, f"m6-fund-{kind}", address, "0.003")
+    m5_mine_payments(facts, "m6-funding", [c for coins in funded.values() for c in coins])
+    for kind, leaf in (("schnorr", None), (ML, None), ("mixed", ML), ("pq2", SLH)):
+        coins = funded[kind]
+        m5_move(net, facts, f"m6-move-{kind}", kind, coins[0]["address"], coins, E4, leaf)
+    after = m5_overview(facts, "m6-empty-overview", E4)
+    old = {a["kind"]: a for a in after["accounts"]}
+    for kind in ("schnorr", ML, "mixed"):
+        a = old[kind]
+        require(a["complete"] and a["coins"] == a["spendable"] == a["incoming"] == a["pending"] == 0,
+                f"{kind} still has coins")
+    require(after["pq2"]["complete"] and all(a["address"] != pq2_address or
+            (a["complete"] and not a["coins"] and a["spendable"] == a["incoming"] == a["pending"] == 0)
+            for a in after["pq2"]["addresses"]), "the old pq2 address still has coins")
+
+
+def scan_finished(answer):
+    result = answer["scan"]["ok"]
+    require(answer["seconds"] >= 0, "scan did not report its duration")
+    return result
+
+
+def old_coins(facts, label, view):
+    # The overview lists each pq2 coin, but exposes only totals for the fixed addresses.
+    accounts = {a["kind"]: a for a in view["accounts"]}
+    addresses = [a["address"] for a in accounts.values()]
+    scan = cli("n1", "scantxoutset", "start", json.dumps([f"addr({a})" for a in addresses]))
+    facts[label] = scan
+    require(scan["success"] is True and scan["height"] == view["chain"]["tip"],
+            f"{label}: expected a node inventory at the wallet tip")
+    scripts = {kind: cli("n1", "validateaddress", a["address"])["scriptPubKey"] for kind, a in accounts.items()}
+    fixed = {}
+    for kind, a in accounts.items():
+        coins = {tx_outpoint(c): round(c["amount"] * 100_000_000) for c in scan["unspents"]
+                 if c["scriptPubKey"] == scripts[kind]}
+        require(a["complete"] and a["coins"] == len(coins) and a["spendable"] == sum(coins.values()),
+                f"{label}: fixed account {kind} differs from the node inventory")
+        fixed[kind] = (a["address"], coins)
+    pq2_view = view["pq2"]
+    require(pq2_view is not None and pq2_view["complete"], f"{label}: incomplete pq2 view")
+    pq2_coins = {tx_outpoint(c): c["sats"] for a in pq2_view["addresses"]
+                 for c in a["coins"] if c["height"] is not None}
+    return fixed, pq2_coins
+
+
+def m7(net, facts):
+    """Recovery finds the same coins, and a timed version 2 payment confirms."""
+    restored = {"wallet": "wallet-restored", "restore": True}
+    scan_finished(m5_step(facts, "m7-v2-scan", "v2_scan", **restored))
+    scan_finished(m5_step(facts, "m7-pq2-scan", "scan", **restored))
+    recovered = m5_overview(facts, "m7-restored", E4, **restored)
+    created = m5_overview(facts, "m7-created", E4)
+    a, b = v2_coins(recovered), v2_coins(created)
+    require(recovered["v2"]["complete"] and created["v2"]["complete"] and set(a) == {C0, E2, E4}
+            and a == b and bool(b[E4]), "the two complete version 2 coin inventories must match")
+    require(old_coins(facts, "m7-restored-fixed", recovered) == old_coins(facts, "m7-created-fixed", created),
+            "the two old account inventories must match")
+    answer = m5_step(facts, "m7-timed-send", "timed_send", v2=True, amount="0.0005", to=node_address())
+    require(all(answer[key] >= 0 for key in ("refresh_seconds", "plan_seconds", "confirm_seconds"))
+            and answer["plan"]["send"] == 50_000, "expected the version 2 payment and all three timings")
+    plan_inputs(answer["plan"])
+    m5_confirm(facts, "m7-timed-send", answer["send"])
+
+
+def standing_states(net, facts, label, ec_disabled, mldsa_disabled):
+    states = {n: cli(n, "gettripwireinfo") for n in PAIRED_NODES}
+    facts[label] = states
+    for info in states.values():
+        standing = info["standing"]
+        require(standing["height"] == net["h5"], f"{label}: wrong standing height")
+        for group, name, disabled in (("ec", "standing-0", ec_disabled), ("mldsa", "standing-1", mldsa_disabled)):
+            wires = standing[f"{group}_tripwires"]
+            require(standing[f"{group}_disabled_next_block"] is disabled and len(wires) == 1
+                    and wires[0]["outpoint"] == net["outputs"][name]["outpoint"]
+                    and wires[0]["state"] == ("missing" if disabled else "unspent"),
+                    f"{label}: unexpected standing {group} state")
+
+
+def check_probe(facts, label, probe, allowed):
+    replies = {}
+    facts[label] = replies
+    for node in PAIRED_NODES:
+        reply = cli(node, "testmempoolaccept", json.dumps([probe["hex"]]))[0]
+        replies[node] = reply
+        require(reply["txid"] == probe["txid"] and reply["allowed"] is allowed,
+                f"{label}: unexpected {node} verdict for held transaction")
+
+
+def standing_fallback(net, facts, label, wire, first_leaf, next_leaf):
+    address = m5_address(facts, f"{label}-address", E4)
+    coins = m5_fund(facts, f"{label}-funding", address, "0.003", 13)
+    m5_mine_payments(facts, f"{label}-funding", coins)
+    signal = path("signal")
+    os.makedirs(signal, exist_ok=True)
+    ready, go = (os.path.join(signal, name) for name in ("held-ready", "held-go"))
+    for filename in (ready, go):
+        if os.path.exists(filename):
+            os.remove(filename)
+    to = node_address()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        run = worker.submit(step, "held", f"{label}-held", signal=signal, v2=True, amount="all", to=to)
+        try:
+            for _ in range(3000):
+                if os.path.exists(ready) or run.done():
+                    break
+                time.sleep(0.2)
+            if run.done():
+                facts[f"{label}-held"] = run.result()
+            require(os.path.exists(ready), f"{label}: the wallet did not hold a signed transaction")
+            probe_file = path("wallet-created", "held-probe.json")
+            with open(probe_file) as f:
+                probe = json.load(f)
+            os.remove(probe_file)
+            check_probe(facts, f"{label}-accepted-before", probe, True)
+            standing_states(net, facts, f"{label}-standing-before", wire == "standing-1", False)
+            before = tip()
+            spent = privnet.tripwire(wire)
+            facts[f"{label}-tripwire"] = spent
+            require(spent["height"] == before + 1, f"{label}: the tripwire must be mined in one new block")
+            m5_confirmed(facts, f"{label}-tripwire-confirmations", [spent["txid"]])
+            standing_states(net, facts, f"{label}-standing-after", True, wire == "standing-1")
+            m5_tip(net, facts, f"{label}-tripwire-tip", spent["height"])
+            check_probe(facts, f"{label}-refused-after", probe, False)
+        finally:
+            with open(go, "w") as f:
+                f.write("go\n")
+        answer = run.result()
+    facts[f"{label}-held"] = answer
+    plan = answer["plan"]
+    inputs = check_leaves(plan, {C0: ML, E4: first_leaf})
+    e4_count = sum(i["template"] == E4 for i in inputs)
+    require(0 < e4_count <= 12 and plan["v2"]["fallback_size"] <= 100_000 and plan["left"] >= 1,
+            f"{label}: held plan did not respect the fallback size and input limits")
+    if next_leaf == SLH:
+        require(e4_count == 12, f"{label}: expected the largest e4-hybrid3 plan")
+    original = answer["send"]["ok"]
+    require(original["txid"] == probe["txid"] and original["result"]["kind"] == "rejected"
+            and original["rebuild_error"] is None, f"{label}: wallet must report the held spend refused with a rebuild")
+    rebuilt = original["rebuilt"]
+    rebuilt_inputs = check_leaves(rebuilt, {C0: ML, E4: next_leaf})
+    chosen = {tx_outpoint(i["coin"]): (i["template"], i["coin"]["sats"]) for i in inputs}
+    require(chosen == {tx_outpoint(i["coin"]): (i["template"], i["coin"]["sats"]) for i in rebuilt_inputs},
+            f"{label}: the rebuild must keep the same coins")
+    require(rebuilt["v2"]["fallback_size"] <= 100_000 and rebuilt["size"] <= 100_000,
+            f"{label}: the rebuild must fit the size limit")
+    tx = m5_confirm(facts, f"{label}-rebuilt", answer["rebuilt_send"])
+    require(input_outpoints(tx) == set(chosen), f"{label}: the confirmed rebuild must spend those same coins")
+    absent = {n: cli(n, "getrawtransaction", original["txid"], 1, check=False) for n in PAIRED_NODES}
+    facts[f"{label}-original-after-rebuild"] = absent
+    require(all(isinstance(reply, tuple) and reply[0] != 0 for reply in absent.values()),
+            f"{label}: the rejected transaction must stay absent from both nodes")
+
+
+def m8(net, facts):
+    """Spending standing-0 changes the e4-hybrid3 leaf from Schnorr to ML-DSA-44."""
+    standing_fallback(net, facts, "m8", "standing-0", "schnorr", ML)
+    plan = m5_step(facts, "m8-later-plan", "plan", v2=True, amount="all", to=node_address())["ok"]
+    check_leaves(plan, {C0: ML, E4: ML})
+    require_input(plan, E4, ML)
+
+
+def m9(net, facts):
+    """Spending standing-1 forces the largest SLH-DSA rebuild and c0-pq2 still takes ML-DSA-44."""
+    standing_fallback(net, facts, "m9", "standing-1", ML, SLH)
+    address = m5_address(facts, "m9-ac-address", C0, config="wallet-ac.json")
+    coins = m5_fund(facts, "m9-c0-funding", address, "0.003")
+    m5_mine_payments(facts, "m9-c0-funding", coins)
+    answer = m5_step(facts, "m9-c0-send", "send", v2=True, amount="all", to=node_address())
+    check_leaves(answer["plan"], {C0: ML, E4: SLH})
+    require_input(answer["plan"], E4, SLH)
+    require_input(answer["plan"], C0, ML, coins[0])
+    tx = m5_confirm(facts, "m9-c0-send", answer["send"])
+    require(tx_outpoint(coins[0]) in input_outpoints(tx), "the mined spend must include the c0-pq2 coin")
+
+
+def m10(net, facts):
+    """Opting in requires a scan, issues e2-pq2 and spends it through SLH-DSA."""
+    require("ok" in m5_step(facts, "m10-enable", "v2_e2pq2", enabled=True), "could not enable e2-pq2")
+    try:
+        address = m5_address(facts, "m10-address", E2, e2pq2=True)
+        require("ok" in (facts["m10-address"]["scan"] or {}), "e2-pq2 issuance must follow a scan")
+        coins = m5_fund(facts, "m10-funding", address, "0.003")
+        m5_mine_payments(facts, "m10-funding", coins)
+        answer = m5_step(facts, "m10-send", "send", v2=True, amount="all", to=node_address())
+        check_leaves(answer["plan"], {C0: ML, E2: SLH, E4: SLH})
+        require_input(answer["plan"], E2, SLH, coins[0])
+        tx = m5_confirm(facts, "m10-send", answer["send"])
+        require(tx_outpoint(coins[0]) in input_outpoints(tx), "the mined spend must include the e2-pq2 coin")
+    finally:
+        require("ok" in m5_step(facts, "m10-disable", "v2_e2pq2", enabled=False), "could not disable e2-pq2")
+
+
+def m11(net, facts):
+    """A backup code opens version 2 and can pay and move from its fixed SLH1 address."""
+    legacy = {"wallet": "wallet-legacy", "legacy": True}
+    scan_finished(m5_step(facts, "m11-scan", "v2_scan", **legacy))
+    view = m5_overview(facts, "m11-overview", E4, **legacy)
+    address = next(a["address"] for a in view["accounts"] if a["kind"] == "slh1")
+    template = view["v2"]["template"]
+    m5_address(facts, "m11-v2-address", template, **legacy)
+    coins = m5_fund(facts, "m11-funding", address, "0.003", 2)
+    m5_mine_payments(facts, "m11-funding", coins)
+    to = node_address()
+    answer = m5_step(facts, "m11-send", "plan_account", kind="slh1", confirm=True, amount="0.001", to=to, **legacy)
+    plan = answer["plan"]
+    require(plan["from"] == "slh1" and plan["signature"] == SLH and plan["send"] == 100_000 and plan["to"] == to,
+            "expected a fixed SLH1 payment to the node")
+    tx = m5_confirm(facts, "m11-send", answer["send"])
+    spent = input_outpoints(tx)
+    original = {tx_outpoint(c) for c in coins}
+    require(bool(spent) and spent <= original, "fixed payment must spend coins of the funded SLH1 address")
+    require(any(o["scriptPubKey"].get("address") == to and round(o["value"] * 100_000_000) == 100_000
+                for o in tx["vout"]), "the mined fixed payment must pay the node")
+    rest = [c for c in coins if tx_outpoint(c) not in spent]
+    rest.extend({"txid": tx["txid"], "vout": o["n"]} for o in tx["vout"] if o["scriptPubKey"].get("address") == address)
+    require(bool(rest), "there must be SLH1 coins left to move")
+    m5_move(net, facts, "m11-move", "slh1", address, rest, template, SLH, **legacy)
+
+
+M5_CHECKS = {"m1": m1, "m2": m2, "m3": m3, "m4": m4, "m5": m5, "m6": m6,
+             "m7": m7, "m8": m8, "m9": m9, "m10": m10, "m11": m11}
+
+
 def main():
     if not WALLET_SRC:
         raise SystemExit("set PRIVNET_WALLET_SRC")
+    net = privnet.network()
+    m5 = net.get("m5", False)
+    table = M5_CHECKS if m5 else CHECKS
+    wanted = list(table) if sys.argv[1:] == ["all"] else sys.argv[1:]
+    for name in wanted:
+        if name not in table:
+            raise SystemExit(f"check {name} is not available in {'M5' if m5 else 'M4'} mode")
     if os.path.exists(evidence("results.json")):
         with open(evidence("results.json")) as f:
             RESULTS.update(json.load(f))
-    wanted = list(CHECKS) if sys.argv[1:] == ["all"] else sys.argv[1:]
-    for c in wanted:
-        CHECKS[c]()
+    for name in wanted:
+        if m5:
+            facts = {"deployed_limits": net.get("deployed_limits", False)}
+            try:
+                table[name](net, facts)
+            except (SystemExit, ValueError, KeyError, StopIteration, TypeError) as error:
+                record(name, False, str(error) or type(error).__name__, **facts)
+                raise SystemExit(1) from error
+            record(name, True, table[name].__doc__, **facts)
+        else:
+            table[name]()
 
 
 if __name__ == "__main__":

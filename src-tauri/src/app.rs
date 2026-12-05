@@ -1995,9 +1995,10 @@ async fn overview_of(state: &AppState) -> Res<Overview> {
 /// covering ceil((tip - from + 1)/10,000) ranges in requests of at most 12 ranges.
 /// A recovery batch makes one walk of ceil((tip - start + 1)/10,000) ranges and one coin batch.
 /// These counts assume answers cover their whole piece. A partial answer or a difference in the
-/// end heights of two sources' answers adds requests and ranges. The next piece starts after the
-/// lower end, and the source that went further is asked again from there. There is no exact bound
-/// on the extra requests and ranges. Retry-After can add requests.
+/// end heights of two sources' answers can add requests and ranges. If the lower answer ends at
+/// its source's tip, the walk ends there. Otherwise, the next piece starts at that answer's
+/// `to + 1`. There is no exact bound on the extra requests and ranges. A retry can ask for ranges
+/// a source has already counted against the visitor.
 /// A version 2 plan asks ceil(o/20) batches for watched addresses of spendable templates,
 /// ceil(c/20) for other version 2 addresses without a recent answer (all of them while a
 /// version 2 payment is in the mempool), and ceil(x/20) for fixed and pq2 cache misses.
@@ -11694,6 +11695,30 @@ mod pq2_tests {
             let plan = plan_move(&w, Kind::Schnorr, None).unwrap();
             assert_eq!(plan.send + plan.fee, 250_000);
             assert_eq!(plan.inputs, 2);
+        }
+
+        #[test]
+        fn a_pq2_move_stops_if_an_earlier_payment_becomes_proven_during_the_dialog() {
+            let (w, source) = funded("move-proven-in-dialog");
+            let old = unclear_mldsa_payment(&w, &source);
+            let plan = plan_move(&w, Kind::Pq2, Some(&source)).unwrap();
+            assert_eq!((plan.inputs, plan.replaces), (2, 1));
+
+            let mut asked = false;
+            let failed = block(send_plan(&w.state, &plan.id, Some("en"), |_| {
+                asked = true;
+                edit_sent(&w.state, |sent| {
+                    let earlier = sent.iter_mut().find(|s| s.txid == old.txid).unwrap();
+                    earlier.status = "confirmed".into();
+                    earlier.confirmations = REQUIRED_BLOCKS;
+                    earlier.proof_verified = true;
+                }).unwrap();
+                std::future::ready(true)
+            }));
+            assert!(asked);
+            assert_eq!(failed.unwrap_err().code, "coins_changed");
+            assert!(c0_change_book(&w.state).handed_out.is_empty());
+            assert!(guard(&w.net.broadcasts).is_empty());
         }
 
         #[test]

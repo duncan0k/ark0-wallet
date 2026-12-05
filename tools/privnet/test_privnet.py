@@ -13,6 +13,7 @@ import types
 import unittest
 from unittest.mock import patch
 import privnet as p
+import checks
 
 
 class Harness(unittest.TestCase):
@@ -363,6 +364,114 @@ class Harness(unittest.TestCase):
             old = p.site_env(site, dict(self.net, m5=False))
             self.assertEqual(old["ARK0_RPC_URL"], f"http://127.0.0.1:{p.NODES[node]}/")
             self.assertEqual(old["PYTHONPATH"], p.SITE)
+
+
+    def test_m5_wallet_configs_describe_both_standing_groups(self):
+        self.net["heights"] = {"p2mr": 1, "p2mr_standing": self.net["h5"]}
+        p.write_wallet_configs(self.net)
+        for suffix in ("ab", "ac"):
+            config = json.loads(Path(p.path(f"wallet-{suffix}.json")).read_text())
+            self.assertEqual(config["heights"], self.net["heights"])
+            self.assertEqual(config["standing_tripwires"], {"ec": ["tx:0"], "mldsa": ["tx:2"]})
+            self.assertEqual(config["v2_first_height"], self.net["v2_first_height"])
+            self.assertEqual(config["lattice_tripwires"], self.net["lattice_tripwires"])
+            self.assertEqual(config["signet_challenge"], self.net["challenge"])
+            self.assertEqual(config["api_bases"], ["http://127.0.0.1:18501",
+                                                   f"http://127.0.0.1:{p.SITES[suffix[-1].upper()][1]}"])
+
+    def test_m4_wallet_configs_keep_the_original_shape(self):
+        net = dict(self.net, m5=False, heights={"p2mr": 1})
+        p.write_wallet_configs(net)
+        for suffix, port in (("ab", 18502), ("ac", 18503)):
+            config = json.loads(Path(p.path(f"wallet-{suffix}.json")).read_text())
+            self.assertEqual(config, {"api_bases": ["http://127.0.0.1:18501", f"http://127.0.0.1:{port}"],
+                                      "signet_challenge": net["challenge"], "heights": net["heights"],
+                                      "lattice_tripwires": net["lattice_tripwires"],
+                                      "pqblock": {"height": 1_000_000, "key": None}})
+
+    def test_m5_setup_records_deployed_limits(self):
+        with patch.dict(os.environ, PRIVNET_DEPLOYED_LIMITS="1"):
+            self.test_setup()
+        self.assertIs(p.network()["deployed_limits"], True)
+
+    def test_m4_setup_refuses_deployed_limits(self):
+        Path(p.path("network.json")).unlink()
+        with patch.dict(os.environ, PRIVNET_M5="0", PRIVNET_DEPLOYED_LIMITS="1"):
+            with self.assertRaisesRegex(SystemExit, "PRIVNET_DEPLOYED_LIMITS=1 requires M5"):
+                p.setup()
+        self.assertFalse(Path(p.path("network.json")).exists())
+
+    def test_site_limits_follow_the_recorded_setting(self):
+        self.net["sites"] = {site: "/prepared/" + site for site in "ABC"}
+        rates = {"RATE_PER_SECOND": "1000", "RATE_BURST": "10000",
+                 "FRESH_STATE_PER_SECOND": "1000", "FRESH_STATE_BURST": "10000"}
+        with patch.dict(os.environ, {name: "1" for name in rates}):
+            for site in "ABC":
+                deployed = p.site_env(site, dict(self.net, deployed_limits=True))
+                raised = p.site_env(site, self.net)
+                self.assertTrue(rates.keys().isdisjoint(deployed))
+                self.assertEqual({name: raised[name] for name in rates}, rates)
+
+    def test_site_commands_touch_only_the_selected_site(self):
+        for mode in (False, True):
+            net = dict(self.net, m5=mode, sites={site: "/prepared/" + site for site in "ABC"})
+            p.save_network(net)
+            for site, pid in zip("ABC", (100, 101, 102)):
+                Path(p.path(f"site-{site}.pid")).write_text(str(pid))
+            with patch.object(sys, "argv", ["privnet.py", "site-stop", "B"]), patch.object(p.os, "kill") as kill:
+                p.main()
+            kill.assert_called_once_with(101, 15)
+            self.assertFalse(Path(p.path("site-B.pid")).exists())
+            with patch.object(sys, "argv", ["privnet.py", "site-start", "B"]), \
+                 patch.object(p.subprocess, "Popen") as popen, patch.object(p.urllib.request, "urlopen") as request:
+                popen.return_value.pid = 103
+                p.main()
+            popen.assert_called_once()
+            request.assert_called_once_with("http://127.0.0.1:18502/api/state", timeout=5)
+            for site, pid in zip("ABC", (100, 103, 102)):
+                self.assertEqual(Path(p.path(f"site-{site}.pid")).read_text(), str(pid))
+
+
+class Checks(unittest.TestCase):
+    def test_all_uses_the_networks_mode_and_order(self):
+        for m5 in (False, True):
+            called = []
+            m4_table = {name: lambda name=name: called.append(name) for name in checks.CHECKS}
+            m5_table = {name: lambda net, facts, name=name: called.append(name) for name in checks.M5_CHECKS}
+            with patch.object(checks, "WALLET_SRC", "/wallet"), patch.object(p, "network", return_value={"m5": m5}), \
+                 patch.object(sys, "argv", ["checks.py", "all"]), patch.object(checks, "CHECKS", m4_table), \
+                 patch.object(checks, "M5_CHECKS", m5_table), patch.object(checks, "record"), \
+                 patch.object(checks, "evidence", return_value=object()), patch.object(checks.os.path, "exists", return_value=False):
+                checks.main()
+            self.assertEqual(called, list(m5_table if m5 else m4_table))
+
+    def test_checks_of_the_other_mode_fail_before_any_step(self):
+        for m5, names in ((False, ["1", "m1"]), (True, ["m1", "1"])):
+            with patch.object(checks, "WALLET_SRC", "/wallet"), patch.object(p, "network", return_value={"m5": m5}), \
+                 patch.object(sys, "argv", ["checks.py", *names]), patch.object(checks, "evidence") as evidence, \
+                 patch.object(checks, "step") as step, self.assertRaisesRegex(SystemExit, "not available"):
+                checks.main()
+            evidence.assert_not_called()
+            step.assert_not_called()
+
+    def test_wait_sites_paces_each_site_with_deployed_limits(self):
+        elapsed = [0]
+        calls = {18501: [], 18502: []}
+
+        def reply(args, **kwargs):
+            port = int(args[-1].split(":")[-1].split("/")[0])
+            calls[port].append(elapsed[0])
+            height = 300 if elapsed[0] >= 2 else 299
+            return types.SimpleNamespace(stdout=json.dumps({"blocks": height}) + "\n200")
+
+        def sleep(seconds):
+            elapsed[0] += seconds
+
+        with patch.object(checks.subprocess, "run", side_effect=reply), \
+             patch.object(checks.time, "monotonic", side_effect=lambda: elapsed[0]), \
+             patch.object(checks.time, "sleep", side_effect=sleep):
+            checks.wait_sites(300, deployed_limits=True)
+        self.assertEqual(calls, {18501: [0, 1, 2], 18502: [0, 1, 2]})
 
 
 if __name__ == "__main__":

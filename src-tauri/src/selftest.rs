@@ -23,6 +23,12 @@ const BIP340_AUX: &str = "000000000000000000000000000000000000000000000000000000
 const BIP340_MSG: &str = "243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89";
 const BIP340_SIG: &str = "6896bd60eeae296db48a229ff71dfe071bde413e6d43f917dc8dcf8c78de33418906d11ac976abccb20b091292bff4ea897efcb639ea871cfa95f6de339e4b0a";
 
+const V2_WORDS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+                       abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+const V2_WORDS_ADDRESS: &str = "tb1z2v3kmgpnnmjl88d9x6vc88uh5kzm32s7z6jxlfzyecxpw9tasgpsateyv5";
+const V2_BACKUP_SEED: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+const V2_BACKUP_ADDRESS: &str = "tb1zv6s754ec7g3ytnulexq74cnpk5atwusfgl4naef89chg7htrdekqy2h3np";
+
 #[derive(Serialize)]
 pub struct Check {
     pub name: &'static str,
@@ -71,6 +77,15 @@ fn measure(name: &'static str, runs: usize, mut f: impl FnMut()) -> Timing {
 
 fn check(checks: &mut Vec<Check>, name: &'static str, ok: bool, detail: impl Into<String>) {
     checks.push(Check { name, ok, detail: detail.into() });
+}
+
+fn v2_address_matches(secret: &crate::keys::Secret, template: crate::keys_v2::Template, expected: &str) -> bool {
+    use crate::keys::{network_id, ARK0_CHALLENGE};
+    use crate::keys_v2::{tree, Position, Roots};
+
+    Roots::from_secret(secret, &network_id(ARK0_CHALLENGE))
+        .and_then(|roots| Position::new(template, 0, 0).and_then(|p| tree(&roots, p)))
+        .is_ok_and(|tree| tree.address == expected)
 }
 
 pub fn run() -> Report {
@@ -215,6 +230,17 @@ pub fn run() -> Report {
         }
     });
     check(&mut checks, "derivation_v2_common", v2_ok, "s, x-only key, ML-DSA public key and address match the web vectors");
+    // Version 2 at 0/0 from the first wallets in derivation-v2.json and web-wallet-v2-vectors.json.
+    let words_ok = crate::keys::Secret::from_phrase(V2_WORDS).is_ok_and(|secret| {
+        v2_address_matches(&secret, crate::keys_v2::Template::C0Pq2, V2_WORDS_ADDRESS)
+    });
+    check(&mut checks, "derivation_v2_words", words_ok, "c0-pq2 address matches the words vector");
+    let backup = crate::keys::Secret::Legacy {
+        seed: crate::keys::SecretBytes(zeroize::Zeroizing::new(bytes32(V2_BACKUP_SEED))),
+    };
+    let backup_ok = v2_address_matches(&backup, crate::keys_v2::Template::E2Pq2, V2_BACKUP_ADDRESS);
+    check(&mut checks, "derivation_v2_backup_code", backup_ok, "e2-pq2 address matches the backup code vector");
+
     // --- the operating system's random generator, as mldsa-native sees it ---
     let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
     let ra = mldsa::pqw_randombytes(a.as_mut_ptr(), a.len());
@@ -240,6 +266,12 @@ fn ok_word(ok: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_v2_address_check_rejects_another_address() {
+        let secret = crate::keys::Secret::from_phrase(super::V2_WORDS).unwrap();
+        assert!(!super::v2_address_matches(&secret, crate::keys_v2::Template::C0Pq2, super::V2_BACKUP_ADDRESS));
+    }
+
     #[test]
     fn selftest_passes() {
         let report = super::run();

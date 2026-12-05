@@ -29,6 +29,8 @@ test range, so no confirmation here is ever proven by block signatures.
 
 ## Running it
 
+The M4 checks follow how versions 0.2.x hand out addresses, and the M5 checks cover address issuance from 0.3.0.
+
 ```bash
 export PRIVNET_BIN=/path/to/ark0-node-m4tb/bin PRIVNET_SRC=/path/to/bitcoin PRIVNET_SITE=/path/to/web
 export PRIVNET_DIR=/tmp/<a new directory> PRIVNET_WALLET_SRC=/path/to/wallet/src-tauri
@@ -59,6 +61,13 @@ The steps (`src-tauri/src/privnet_e2e.rs`): `overview`, `activity`, `scan`, `add
 wallet needs it), `plan` and `send` (`from`, `to`, `amount`, `path`: `mldsa44` or `slhdsa128s`), and `held` (a
 spend that waits, signed, right before it is recorded and sent, until `held-go` appears in
 `ARK0_PRIVNET_SIGNAL`; then it goes as the wallet sends it, and the plan the wallet offers after it is confirmed).
+The version 2 steps are `v2_scan` (`wider`, default false, timed), `v2_address` (`e2pq2`, default false,
+scanning first when needed), and `v2_e2pq2` (`enabled`, a boolean). The `move` step takes `from`
+(`schnorr`, `mldsa44`, `mixed`, `slh1` or `pq2`), `address` for pq2, and optional `confirm`.
+The `plan`, `send`, `held` and `timed_send` steps take `v2: true` for a version 2 payment, with
+`to`, `amount` (which can be `all`) and optional `only_slh`. The `plan_account` step also accepts
+`kind: "slh1"` and can confirm a plan with `confirm: true`.
+
 A step uses only a wallet directory that is new or empty, or that carries the marker `privnet-network` (the
 network's challenge) the harness wrote when it made it; any other directory, a release wallet's above all, is
 refused before anything in it is opened. The first step on a data directory makes the wallet as the create flow does, from fixed words (with `restore`
@@ -87,13 +96,41 @@ identifier: it keeps its files under `si.ark0.wallet.privnet`, never a release w
 
 ## M5 network and page adapter
 
-The M4 invocation above and checks.py are unchanged. To create an M5 network, use the package's bin directory and a
-web tree with wallet dependencies already installed. No package name or package-specific patch is assumed.
+On M5, checks.py runs the version 2 checks. To create the network, use the package's bin directory and a web tree
+with wallet dependencies already installed. No package name or package-specific patch is assumed.
 
-    export PRIVNET_M5=1 PRIVNET_H5=300
+    export PRIVNET_M5=1 PRIVNET_H5=300 PRIVNET_DEPLOYED_LIMITS=1
     export PRIVNET_BIN=/path/to/m5/bin PRIVNET_SRC=/path/to/source
     export PRIVNET_WEB_TREE=/path/to/web PRIVNET_DIR=/tmp/new-m5-network
+    export PRIVNET_WALLET_SRC=/path/to/wallet/src-tauri
     python3 tools/privnet/privnet.py setup
+    python3 tools/privnet/checks.py all
+    python3 tools/privnet/privnet.py stop
+
+Run the checks in order on a fresh setup with both drills spent. Use `checks.py mN` to run one check on the
+network the preceding checks have left. `all` selects the network mode's check list. Answers and the
+summary go to `$PRIVNET_DIR/evidence/`.
+
+- `m1` issues c0-pq2 and confirms payments through ML-DSA-44 and SLH-DSA below the standing gate.
+- `m2` issues c0-pq2 at H5 + 5 and e4-hybrid3 at H5 + 6, then funds the e4-hybrid3 address.
+- `m3` reorganizes below the gate and mines back above it, where the e4-hybrid3 coin is confirmed again.
+- `m4` spends the e4-hybrid3 coin through Schnorr with e4-hybrid3 change and nLockTime H5.
+- `m5` checks issuance and spending with site A stopped, its node state unavailable, and site C as the second source.
+- `m6` moves confirmed coins from the three fixed accounts and an old pq2 address to e4-hybrid3.
+- `m7` restores the words, compares coin inventories, and times recovery and a version 2 payment.
+- `m8` pulls standing-0 while a signed payment is held, checks refusal on both nodes, and confirms the ML-DSA-44 rebuild.
+- `m9` pulls standing-1, confirms the largest SLH-DSA rebuild, and spends a c0-pq2 input through ML-DSA-44.
+- `m10` enables e2-pq2, scans, issues and spends through SLH-DSA, then disables e2-pq2.
+- `m11` restores a backup code, issues a version 2 address, and pays and moves from its fixed SLH1 address.
+
+For the held payments, both nodes check a separately signed copy of the same transaction before and after the
+tripwire. The wallet must report an actual broadcast refusal with the same txid before its rebuild can pass.
+
+`PRIVNET_DEPLOYED_LIMITS=1` is available on M5 and records `deployed_limits: true` in `network.json`.
+Every site then uses its defaults, including `RATE_PER_SECOND` 5, `RATE_BURST` 40, `FRESH_STATE_PER_SECOND`
+0.2 and `FRESH_STATE_BURST` 20. Start and restart keep the recorded setting. Wallet and harness requests
+to each site share the same visitor, 127.0.0.1. The desktop harness polls a site at most once a second for
+up to 60 seconds in this mode. With the option omitted the sites use the raised rates.
 
 PRIVNET_H5 is restricted to 180 through 2000, inclusive. PRIVNET_UTIL optionally names the bitcoin-util executable
 in M5 mode only; its default is PRIVNET_BIN/bitcoin-util. M4 always uses PRIVNET_BIN/bitcoin-util. The package
@@ -114,6 +151,12 @@ Setup spends m3-drill after height 130 and lattice-drill after height 160, unles
 standing outputs remain unspent. Setup stops at H5 - 10. M5 mining obtains a fresh funds address for each block,
 including blocks mined after invalidation; M4 keeps its fixed address. The heights, fixed five-second block-time
 steps, and signing/mining mechanism otherwise remain the same.
+
+Both M5 wallet files carry `heights.p2mr_standing` and `v2_first_height` from `network.json`, and exactly the
+node's two standing outpoints in `standing_tripwires` (`standing-0` under `ec`, `standing-1` under `mldsa`).
+A recovery scan misses a version 2 address handed out below `v2_first_height`. Setup ends at H5 - 10,
+above that height, so no wallet in the checks runs below it. A network made another way must also keep
+all wallet runs at or above that height.
 
     python3 tools/privnet/privnet.py tripwire standing-0
 
@@ -144,6 +187,12 @@ sites.
 
 ### Preparing and restarting a site
 
+    python3 tools/privnet/privnet.py site-stop A
+    python3 tools/privnet/privnet.py site-start A
+
+These commands act on just the chosen site (A, B or C) in either mode. `site-start` waits for the site to
+answer before returning.
+
     python3 tools/privnet/privnet.py web-prepare TREE OUT
     python3 tools/privnet/privnet.py site-restart A OUT
 
@@ -162,8 +211,7 @@ fallback tree without the test-network build cannot be prepared or served throug
 
 Set CHAIN_ADAPTER to the absolute path of tools/privnet/web-adapter.mjs in the web page run. open({tree}) attaches
 to the already running network in PRIVNET_DIR and accepts a prepared tree for this network only. It returns site
-A's origin, the recorded heights, and deployedLimits: false because the sites raise RATE_* and FRESH_STATE_*
-limits. Other server limits still apply.
+A's origin, the recorded heights, and `deployedLimits` from `network.json` (false when absent).
 
 The module implements tip, pay, payInBlocks, mine, setTip, spendTripwire, delayNextBroadcast, loseNextBroadcast,
 failState, unfailState, restartServer, and close. pay accepts bigint satoshis. payInBlocks returns txids and a

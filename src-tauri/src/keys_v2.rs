@@ -1,4 +1,4 @@
-//! Derivation version 2, reserved for future use: no address or request uses these keys yet.
+//! Derives the keys of the version 2 templates.
 //! Version 1 stays unchanged and opens every existing address.
 //!
 //! A 24-word wallet uses its standard 64-byte BIP-39 seed without a passphrase. HKDF-Extract
@@ -26,13 +26,11 @@
 //! Key bytes are passed by value to secp256k1's constructor, which has no borrowing form in
 //! this version, so the temporary copies left on the stack are not wiped; the library's
 //! key pair is erased when SchnorrKey is dropped.
+//! A secret returned or moved by value can leave copies on the stack that are not wiped.
 //! The key pair lives in a private submodule that hands out only the x-only key and signatures.
 //! Rescue statement 0x01's K is 1..=64 printable ASCII bytes, excluding lengths 28 and
 //! 29 (tokens of 64 or 65 bytes are excluded). The constant K is 26 bytes; every possible
 //! output label is 30..=55 bytes and also satisfies this rule. This is not BIP-32.
-
-// Version 2 is reserved for future app use; only the self-test uses it today.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use crate::keys::Secret;
 use crate::{mldsa, slhdsa};
@@ -264,8 +262,12 @@ mod schnorr_pair {
 /// All secret values, including unsuccessful candidates, stay in wiping buffers.
 pub struct SchnorrKey {
     pub s: Zeroizing<[u8; 32]>,
+    // Only the tests read the secret scalar.
+    #[cfg_attr(not(test), allow(dead_code))]
     d: Zeroizing<[u8; 32]>,
     pair: schnorr_pair::Pair,
+    // Only the tests read the attempt counter.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub attempt: u8,
 }
 

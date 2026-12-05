@@ -58,8 +58,26 @@ fn path_of(args: &Value) -> Option<Path> {
     }
 }
 
+fn enabled_arg(args: &Value, name: &str) -> bool {
+    args.get(name).and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn move_from(args: &Value) -> Res<Kind> {
+    match args.get("from").and_then(Value::as_str) {
+        Some("schnorr") => Ok(Kind::Schnorr),
+        Some("mldsa44") => Ok(Kind::Mldsa44),
+        Some("mixed") => Ok(Kind::Mixed),
+        Some("slh1") => Ok(Kind::Slh1),
+        Some("pq2") => Ok(Kind::Pq2),
+        _ => Err(Failure::new("invalid_move_from")),
+    }
+}
+
 fn plan(state: &AppState, args: &Value) -> Res<SendPlan> {
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    if enabled_arg(args, "v2") {
+        return tauri::async_runtime::block_on(plan_v2_payment(state, s("to"), s("amount"), enabled_arg(args, "only_slh")));
+    }
     tauri::async_runtime::block_on(plan_pq2_payment(state, s("from"), s("to"), s("amount"), path_of(args), None))
 }
 
@@ -73,6 +91,17 @@ fn confirm(state: &AppState, id: &str) -> Value {
 fn review() {
     let seconds: u64 = std::env::var("ARK0_PRIVNET_PACE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     std::thread::sleep(Duration::from_secs(seconds));
+}
+
+fn confirm_plan(state: &AppState, planned: Res<SendPlan>) -> Value {
+    match planned {
+        Ok(view) => {
+            let id = view.id.clone();
+            review();
+            json!({"plan": view, "send": confirm(state, &id)})
+        }
+        Err(f) => json!({"plan": {"error": f.code}}),
+    }
 }
 
 fn step(state: &AppState, name: &str, args: &Value) -> Value {
@@ -93,27 +122,54 @@ fn step(state: &AppState, name: &str, args: &Value) -> Value {
             };
             json!({"scan": scan, "address": run(new_pq2_address(state))})
         }
+        "v2_scan" => {
+            let started = Instant::now();
+            let result = run(scan_v2(state, enabled_arg(args, "wider")));
+            json!({"scan": result, "seconds": started.elapsed().as_secs_f64()})
+        }
+        "v2_address" => {
+            let scan_needed = state.v2_bound().and_then(|bound| state.edit_v2_book_of(&bound, |b| b.scan_needed));
+            let scan = match scan_needed {
+                Ok(true) => Some(run(scan_v2(state, false))),
+                _ => None,
+            };
+            json!({"scan": scan, "address": run(new_v2_address(state, enabled_arg(args, "e2pq2")))})
+        }
+        "v2_e2pq2" => match args.get("enabled").and_then(Value::as_bool) {
+            Some(enabled) => run(set_v2_e2pq2(state, enabled)),
+            None => json!({"error": "invalid_enabled"}),
+        },
+        "move" => {
+            let planned = move_from(args).and_then(|kind| {
+                let address = args.get("address").and_then(Value::as_str).map(str::to_string);
+                tauri::async_runtime::block_on(plan_v2_move(state, kind, address))
+            });
+            if enabled_arg(args, "confirm") {
+                confirm_plan(state, planned)
+            } else {
+                now_json(planned)
+            }
+        }
         // A plan only: what the review offers.
         "plan" => now_json(plan(state, args)),
-        // A plan from one of the fixed accounts ("kind": schnorr, mldsa44 or mixed).
+        // A plan from one of the fixed accounts.
         "plan_account" => {
             let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
             let kind = match s("kind").as_str() {
                 "schnorr" => Kind::Schnorr,
                 "mixed" => Kind::Mixed,
+                "slh1" => Kind::Slh1,
                 _ => Kind::Mldsa44,
             };
-            now_json(tauri::async_runtime::block_on(plan_payment(state, kind, s("to"), s("amount"))))
+            let planned = tauri::async_runtime::block_on(plan_payment(state, kind, s("to"), s("amount")));
+            if enabled_arg(args, "confirm") {
+                confirm_plan(state, planned)
+            } else {
+                now_json(planned)
+            }
         }
         // A plan, confirmed at once.
-        "send" => match plan(state, args) {
-            Ok(view) => {
-                let id = view.id.clone();
-                review();
-                json!({"plan": view, "send": confirm(state, &id)})
-            }
-            Err(f) => json!({"plan": {"error": f.code}}),
-        },
+        "send" => confirm_plan(state, plan(state, args)),
         // A spend through the ML-DSA-44 leaf, signed and held right before it is recorded and sent, until the
         // harness has spent the drill tripwire (ARK0_PRIVNET_SIGNAL: "<dir>", with held-ready and held-go in it);
         // then sent as the wallet sends it, and the plan the wallet offers after it, confirmed.
@@ -123,7 +179,23 @@ fn step(state: &AppState, name: &str, args: &Value) -> Value {
                 Err(f) => return json!({"plan": {"error": f.code}}),
             };
             let signal = std::path::PathBuf::from(var("ARK0_PRIVNET_SIGNAL"));
-            *guard(&state.before_commit) = Some(Box::new(move |_: &AppState| {
+            let probe = if enabled_arg(args, "v2") {
+                // A second signature of the same transaction lets both nodes check the held plan
+                // before and after the tripwire. The wallet broadcasts its own signed copy.
+                let pending = guard(&state.pending);
+                let pending = pending.as_ref().expect("the held plan");
+                let v2 = pending.v2.as_ref().expect("a version 2 plan");
+                let session = guard(&state.session);
+                let roots = &session.as_ref().expect("the open wallet").v2_roots;
+                let probe = wallet::sign_v2_plan(&pending.plan, &v2.inputs, roots).expect("sign the probe");
+                Some(json!({"txid": probe.txid, "hex": probe.hex}).to_string())
+            } else {
+                None
+            };
+            *guard(&state.before_commit) = Some(Box::new(move |state: &AppState| {
+                if let Some(probe) = &probe {
+                    std::fs::write(state.dir.join("held-probe.json"), probe.as_bytes()).expect("the wallet directory");
+                }
                 std::fs::write(signal.join("held-ready"), b"signed\n").expect("the signal directory");
                 let started = Instant::now();
                 while !signal.join("held-go").exists() {
@@ -235,6 +307,28 @@ fn the_harness_uses_only_a_directory_it_made_for_this_network() {
     assert_eq!(names, ["pq2.json", "vault.json"]);
     assert_eq!(std::fs::read(release.join("pq2.json")).unwrap(), b"{\"book\": 1}");
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn reads_boolean_step_arguments_with_false_as_the_default() {
+    let args = json!({"v2": true, "only_slh": false, "confirm": "true"});
+    assert!(enabled_arg(&args, "v2"));
+    assert!(!enabled_arg(&args, "only_slh"));
+    assert!(!enabled_arg(&args, "confirm"));
+    assert!(!enabled_arg(&args, "wider"));
+}
+
+#[test]
+fn a_move_requires_a_recognized_source_kind() {
+    for (name, kind) in [
+        ("schnorr", Kind::Schnorr), ("mldsa44", Kind::Mldsa44), ("mixed", Kind::Mixed),
+        ("slh1", Kind::Slh1), ("pq2", Kind::Pq2),
+    ] {
+        assert_eq!(move_from(&json!({"from": name})).unwrap(), kind);
+    }
+    for args in [json!({}), json!({"from": "c0-pq2"}), json!({"from": 1})] {
+        assert_eq!(move_from(&args).unwrap_err().code, "invalid_move_from");
+    }
 }
 
 #[test]

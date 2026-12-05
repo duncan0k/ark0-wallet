@@ -18,8 +18,7 @@
 //!
 //! Derivation version 2 has three templates with fresh keys at each output position. c0-pq2 and
 //! e2-pq2 put S1 and SLH1 at depth one, at leaf versions 0xc0 and 0xe2 respectively. e4-hybrid3
-//! uses leaf version 0xe4, with Schnorr at depth one and S1 and SLH1 paired at depth two. The app
-//! does not use these trees yet.
+//! uses leaf version 0xe4, with Schnorr at depth one and S1 and SLH1 paired at depth two.
 use crate::keys_v2;
 use bech32::{Fe32, Hrp};
 use sha2::{Digest, Sha256};
@@ -262,9 +261,10 @@ impl Template {
 
 /// The public tree of an output at derivation version 2.
 #[derive(Clone, Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct V2Tree {
     pub template: keys_v2::Template,
+    // Only the tests read the Merkle root directly.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub root: [u8; 32],
     pub script_pubkey: Vec<u8>,
     pub address: String,
@@ -273,7 +273,6 @@ pub struct V2Tree {
     pub slhdsa128s_leaf: Leaf,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl V2Tree {
     fn new(template: keys_v2::Template, root: [u8; 32], schnorr_leaf: Option<Leaf>, mldsa44_leaf: Leaf, slhdsa128s_leaf: Leaf) -> Self {
         Self { template, root, script_pubkey: script_pubkey(&root), address: address(&root), schnorr_leaf, mldsa44_leaf, slhdsa128s_leaf }

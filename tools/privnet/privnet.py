@@ -8,6 +8,8 @@ copy of the site's wallet API in front of it (A, B and C). Blocks are signed wit
 
     privnet.py setup                 make the chain: coins, tripwires, the M4 heights; start everything
     privnet.py start | stop          the nodes and the sites
+    privnet.py site-stop SITE        stop site A, B or C
+    privnet.py site-start SITE       start site A, B or C and wait for its answer
     privnet.py mine N                N blocks
     privnet.py pay ADDRESS BTC       a payment from the nodes' wallet (not mined)
     privnet.py drill                 spend the drill lattice tripwire (not mined)
@@ -130,10 +132,11 @@ def site_env(site, net):
     env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LANG")}
     env.update({"ARK0_RPC_URL": f"http://127.0.0.1:{NODES[node]}/", "ARK0_RPC_USER": RPC_USER,
                 "ARK0_RPC_PASSWORD_FILE": path("rpc-password"), "WALLET_LISTEN": f"127.0.0.1:{port}",
-                "WALLET_ORIGIN": f"http://127.0.0.1:{port}", "PYTHONPATH": SITE, "PYTHONDONTWRITEBYTECODE": "1",
-                # A private network asks far more often than a visitor: no per-visitor limits that matter.
-                "RATE_PER_SECOND": "1000", "RATE_BURST": "10000", "FRESH_STATE_PER_SECOND": "1000",
-                "FRESH_STATE_BURST": "10000"})
+                "WALLET_ORIGIN": f"http://127.0.0.1:{port}", "PYTHONPATH": SITE, "PYTHONDONTWRITEBYTECODE": "1"})
+    if not net.get("deployed_limits"):
+        # A private network asks far more often than a visitor: no per-visitor limits that matter.
+        env.update(RATE_PER_SECOND="1000", RATE_BURST="10000",
+                   FRESH_STATE_PER_SECOND="1000", FRESH_STATE_BURST="10000")
     if net.get("m5"):
         env["PYTHONPATH"] = net["sites"][site]
         if site == "A":
@@ -155,12 +158,17 @@ def start_sites(net, selected=None):
     for site, (_, port) in SITES.items():
         if selected is not None and site != selected:
             continue
-        for _ in range(100):
+        deployed = net.get("deployed_limits")
+        deadline = time.monotonic() + 60 if deployed else None
+        for _ in range(60 if deployed else 100):
+            remaining = deadline - time.monotonic() if deployed else 5
+            if remaining <= 0:
+                die(f"site {site} did not answer; see {path(f'site-{site}.log')}")
             try:
-                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5).read()
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=min(5, remaining)).read()
                 break
             except OSError:
-                time.sleep(0.2)
+                time.sleep(min(1, max(0, deadline - time.monotonic())) if deployed else 0.2)
         else:
             die(f"site {site} did not answer; see {path(f'site-{site}.log')}")
 
@@ -211,6 +219,9 @@ def mine(count, net=None):
 
 def setup():
     m5 = os.environ.get("PRIVNET_M5") == "1"
+    deployed = os.environ.get("PRIVNET_DEPLOYED_LIMITS") == "1"
+    if deployed and not m5:
+        die("PRIVNET_DEPLOYED_LIMITS=1 requires M5")
     h5 = m5_height() if m5 else None
     web_tree = os.environ.get("PRIVNET_WEB_TREE", "")
     if not all((BIN, SRC, web_tree if m5 else SITE, DIR)):
@@ -239,6 +250,8 @@ def setup():
                                    ("bitcoin-cli", os.path.join(BIN, "bitcoin-cli")),
                                    ("bitcoin-util", UTIL))})
         net["heights"]["p2mr_standing"] = h5
+        if deployed:
+            net["deployed_limits"] = True
         save_network(net)
     # 1. The chain's start, without the rules that need the tripwire outputs.
     start_nodes(net)
@@ -305,6 +318,10 @@ def write_wallet_configs(net):
                   "heights": net["heights"], "lattice_tripwires": net["lattice_tripwires"],
                   # No ML-DSA-44 block signature on this network: a height above anything it reaches.
                   "pqblock": {"height": 1_000_000, "key": None}}
+        if net.get("m5"):
+            config["standing_tripwires"] = {"ec": [net["outputs"]["standing-0"]["outpoint"]],
+                                            "mldsa": [net["outputs"]["standing-1"]["outpoint"]]}
+            config["v2_first_height"] = net["v2_first_height"]
         with open(path(name), "w") as f:
             json.dump(config, f, indent=2)
 
@@ -560,6 +577,13 @@ def main():
         print(json.dumps(gate(args[0])))
     elif command == "web-prepare":
         web_prepare(args[0], args[1])
+    elif command in ("site-stop", "site-start"):
+        if len(args) != 1 or args[0] not in SITES:
+            die(f"{command} needs site A, B or C")
+        if command == "site-stop":
+            stop_sites(args[0])
+        else:
+            start_sites(network(), args[0])
     elif command == "site-restart":
         site_restart(args[0], args[1] if len(args) > 1 else None)
     elif command == "info":
