@@ -3840,16 +3840,30 @@ async fn send_plan<F: Future<Output = bool>>(
         Err(f) if f.code == "mldsa44_disabled" => return rebuild_unsent(state, &pending, &snapshot).await,
         other => other?,
     };
-    let dialog = crate::confirm::payment(
-        state.dialog_locale(locale),
-        pending.plan.send,
-        &pending.destination.address,
-        pending.plan.fee,
-        pending.plan.change,
-        pending.caution,
-        pending.caution_mined,
-        pending.sources,
-    );
+    let locale = state.dialog_locale(locale);
+    let dialog = if pending.move_to.is_some() {
+        crate::confirm::move_payment(
+            locale,
+            pending.plan.send,
+            &pending.plan_address,
+            &pending.destination.address,
+            pending.plan.fee,
+            pending.caution,
+            pending.caution_mined,
+            pending.sources,
+        )
+    } else {
+        crate::confirm::payment(
+            locale,
+            pending.plan.send,
+            &pending.destination.address,
+            pending.plan.fee,
+            pending.plan.change,
+            pending.caution,
+            pending.caution_mined,
+            pending.sources,
+        )
+    };
     if !ask(dialog).await {
         return Err(Failure::new("cancelled"));
     }
@@ -5176,6 +5190,15 @@ pub struct InputCost {
 }
 
 #[derive(Serialize)]
+pub struct V2InputCost {
+    template: &'static str,
+    signature: Path,
+    signature_bytes: usize,
+    tx_vsize: usize,
+    tx_size: usize,
+}
+
+#[derive(Serialize)]
 pub struct AppInfo {
     version: &'static str,
     api: String,
@@ -5185,12 +5208,25 @@ pub struct AppInfo {
     /// sat/vB, the rate every payment pays.
     fee_rate: u64,
     costs: Vec<InputCost>,
+    v2_costs: Vec<V2InputCost>,
 }
 
 #[tauri::command]
 pub fn app_info(state: State<'_, AppState>) -> AppInfo {
+    app_info_data(state.sources.bases())
+}
+
+fn signature_bytes(path: Path) -> usize {
+    match path {
+        Path::Schnorr => 64,
+        Path::Mldsa44 => MLDSA44_SIGNATURE_CHUNKS.iter().sum(),
+        Path::Slhdsa128s => SLHDSA128S_SIGNATURE_CHUNKS.iter().sum(),
+    }
+}
+
+fn app_info_data(api: String) -> AppInfo {
     // Sizes of a one-in, one-out spend from each address and leaf: what each signature costs on chain.
-    let (xonly, pk) = ([2u8; 32], [3u8; 1312]);
+    let (xonly, pk, slh) = ([2u8; 32], [3u8; 1312], [4u8; 32]);
     let coin = Coin { txid: "00".repeat(32), vout: 0, sats: 100_000, height: 0 };
     let out = vec![(90_000u64, Template::schnorr(&xonly).script_pubkey)];
     let costs = [
@@ -5200,28 +5236,55 @@ pub fn app_info(state: State<'_, AppState>) -> AppInfo {
         (Template::mixed(&xonly, &pk), Path::Mldsa44),
         (Template::pq2(&pk, &xonly), Path::Slhdsa128s),
         (Template::pq2(&pk, &xonly), Path::Mldsa44),
+        (Template::slh1(&slh), Path::Slhdsa128s),
     ]
     .into_iter()
     .map(|(t, path)| {
         let kind = t.kind;
         let a = Account::new(t, path).expect("each has the leaf");
         let s = wallet::measure(&a, std::slice::from_ref(&coin), &out, 0);
-        let signature_bytes = match path {
-            Path::Schnorr => 64,
-            Path::Mldsa44 => MLDSA44_SIGNATURE_CHUNKS.iter().sum(),
-            Path::Slhdsa128s => SLHDSA128S_SIGNATURE_CHUNKS.iter().sum(),
-        };
-        InputCost { kind, signature: path, signature_bytes, tx_vsize: s.vsize, tx_size: s.size }
+        InputCost { kind, signature: path, signature_bytes: signature_bytes(path), tx_vsize: s.vsize, tx_size: s.size }
+    })
+    .collect();
+    let destination = Destination {
+        address: String::new(),
+        script_pubkey: out[0].1.clone(),
+        dust: 0,
+    };
+    let v2_costs = [
+        (V2Tree::c0_pq2(&pk, &slh), &[Path::Mldsa44, Path::Slhdsa128s][..]),
+        (V2Tree::e4_hybrid3(&xonly, &pk, &slh), &[Path::Schnorr, Path::Mldsa44, Path::Slhdsa128s][..]),
+        (V2Tree::e2_pq2(&pk, &slh), &[Path::Slhdsa128s][..]),
+    ]
+    .into_iter()
+    .flat_map(|(tree, paths)| {
+        let tree = Arc::new(tree);
+        let template = tree.template.name();
+        let coin = &coin;
+        let destination = &destination;
+        paths.iter().map(move |&path| {
+            let input = V2Input { coin: coin.clone(), chain: RECEIVE_CHAIN, index: 0, tree: Arc::clone(&tree), path };
+            let (plan, _, _) = wallet::plan_v2_spend(&[input], &[], destination, Amount::All, 0, None)
+                .expect("a single input with enough to pay its fee");
+            V2InputCost {
+                template,
+                signature: path,
+                signature_bytes: signature_bytes(path),
+                tx_vsize: plan.sizes.vsize,
+                tx_size: plan.sizes.size,
+            }
+        })
     })
     .collect();
     AppInfo {
         version: env!("CARGO_PKG_VERSION"),
-        api: state.sources.bases(),
+        api,
         explorer: EXPLORER,
         faucet: FAUCET,
         target: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
         fee_rate: FEE_RATE,
         costs,
+        v2_costs,
     }
 }
 
@@ -5257,11 +5320,18 @@ pub fn qr_svg(text: String) -> Res<String> {
 pub fn open_page(app: AppHandle, state: State<'_, AppState>, page: String, value: Option<String>) -> Res<()> {
     use tauri_plugin_opener::OpenerExt;
     let value = value.unwrap_or_default();
+    let url = wallet_page_url(&state, &page, &value)?;
+    app.opener().open_url(url, None::<&str>).map_err(|_| Failure::new("io"))
+}
+
+fn wallet_page_url(state: &AppState, page: &str, value: &str) -> Res<String> {
     let recorded = || store::load::<Vec<Sent>>(&state.sent_path()).iter().any(|s| s.txid == value);
     let own = || state.snapshot().is_ok_and(|s| s.templates.iter().any(|t| t.address == value))
-        || own_pq2(state.book().ok().as_ref(), &value);
-    let url = page_url(&page, &value, recorded, own).ok_or_else(|| Failure::new("invalid_page"))?;
-    app.opener().open_url(url, None::<&str>).map_err(|_| Failure::new("io"))
+        || own_pq2(state.book().ok().as_ref(), value)
+        || state.v2_bound().is_ok_and(|bound| {
+            state.edit_v2_book_of(&bound, |book| book.find(value).is_some()).unwrap_or(false)
+        });
+    page_url(page, value, recorded, own).ok_or_else(|| Failure::new("invalid_page"))
 }
 
 /// The address of a page `open_page` may open, or None; `recorded` and `own` say whether the value is a
@@ -5291,6 +5361,51 @@ mod privnet_e2e;
 mod tests {
     use super::*;
     use crate::proof;
+
+    #[test]
+    fn app_info_sizes_match_one_input_spends_in_order() {
+        let info = app_info_data(String::new());
+        let (xonly, ml, slh) = ([9; 32], [8; 1312], [7; 32]);
+        let destination = parse_destination(&Template::schnorr(&xonly).address).unwrap();
+        let coin = Coin { txid: "ab".repeat(32), vout: 1, sats: 240_000, height: 1 };
+        let fixed = [
+            (Template::schnorr(&xonly), Path::Schnorr, 64),
+            (Template::mldsa44(&ml), Path::Mldsa44, 2420),
+            (Template::mixed(&xonly, &ml), Path::Schnorr, 64),
+            (Template::mixed(&xonly, &ml), Path::Mldsa44, 2420),
+            (Template::pq2(&ml, &slh), Path::Slhdsa128s, 7856),
+            (Template::pq2(&ml, &slh), Path::Mldsa44, 2420),
+            (Template::slh1(&slh), Path::Slhdsa128s, 7856),
+        ];
+        assert_eq!(info.costs.len(), fixed.len());
+        for (cost, (template, path, bytes)) in info.costs.iter().zip(fixed) {
+            assert_eq!((cost.kind, cost.signature, cost.signature_bytes), (template.kind, path, bytes));
+            let account = Account::new(template, path).unwrap();
+            let outputs = [(100_000, destination.script_pubkey.clone())];
+            let sizes = wallet::measure(&account, std::slice::from_ref(&coin), &outputs, 0);
+            assert_eq!((cost.tx_vsize, cost.tx_size), (sizes.vsize, sizes.size));
+        }
+
+        let c0 = Arc::new(V2Tree::c0_pq2(&ml, &slh));
+        let e4 = Arc::new(V2Tree::e4_hybrid3(&xonly, &ml, &slh));
+        let e2 = Arc::new(V2Tree::e2_pq2(&ml, &slh));
+        let v2 = [
+            (&c0, Path::Mldsa44, 2420),
+            (&c0, Path::Slhdsa128s, 7856),
+            (&e4, Path::Schnorr, 64),
+            (&e4, Path::Mldsa44, 2420),
+            (&e4, Path::Slhdsa128s, 7856),
+            (&e2, Path::Slhdsa128s, 7856),
+        ];
+        assert_eq!(info.v2_costs.len(), v2.len());
+        for (cost, (tree, path, bytes)) in info.v2_costs.iter().zip(v2) {
+            assert_eq!((cost.template, cost.signature, cost.signature_bytes), (tree.template.name(), path, bytes));
+            let input = V2Input { coin: coin.clone(), chain: CHANGE_CHAIN, index: 7, tree: Arc::clone(tree), path };
+            let (plan, _, _) = wallet::plan_v2_spend(&[input], &[], &destination, Amount::All, 0, None).unwrap();
+            assert_eq!(plan.outputs.len(), 1);
+            assert_eq!((cost.tx_vsize, cost.tx_size), (plan.sizes.vsize, plan.sizes.size));
+        }
+    }
 
     fn test_state(label: &str) -> AppState {
         let mut nonce = [0; 8];
@@ -7880,6 +7995,33 @@ mod tests {
         assert_eq!(short_flags, Flags { one_source: false, disagree: true });
         assert!(first[1].starts_with("GET /api/proof?"));
         assert!(second[1].starts_with("GET /api/proof?"));
+    }
+
+    #[test]
+    fn pages_open_for_known_v2_addresses_including_reservations() {
+        let state = test_state("v2-pages");
+        let secret = Secret::new_bip39().unwrap();
+        state.open_session(&secret, state.generation(), true).unwrap();
+        let bound = state.v2_bound().unwrap();
+        let template = V2Template::C0Pq2;
+        let issued = state.v2_tree_of(&bound, template, RECEIVE_CHAIN, 0).unwrap().address;
+        let reserved = state.v2_tree_of(&bound, template, RECEIVE_CHAIN, 1).unwrap().address;
+        let unknown = state.v2_tree_of(&bound, template, RECEIVE_CHAIN, 2).unwrap().address;
+        state.edit_v2_book_of(&bound, |book| {
+            let chain = &mut book.template_mut(template).chains[RECEIVE_CHAIN as usize];
+            assert!(chain.issue(0, &issued));
+            chain.issued = 2;
+            chain.addresses.insert(1, reserved.clone());
+        }).unwrap();
+
+        for address in [&issued, &reserved] {
+            assert_eq!(wallet_page_url(&state, "faucet", address).unwrap(), format!("{FAUCET}?address={address}"));
+            assert_eq!(wallet_page_url(&state, "address", address).unwrap(), format!("{EXPLORER}/address/{address}"));
+        }
+        for page in ["faucet", "address"] {
+            assert_eq!(wallet_page_url(&state, page, &unknown).unwrap_err().code, "invalid_page");
+        }
+        std::fs::remove_dir_all(&state.dir).unwrap();
     }
 
     #[test]
@@ -10739,6 +10881,33 @@ mod pq2_tests {
 
         fn plan_move(w: &Wallet, from: Kind, address: Option<&str>) -> Res<SendPlan> {
             block(plan_v2_move(&w.state, from, address.map(str::to_string)))
+        }
+
+        #[test]
+        fn send_plan_opens_the_dialog_for_each_kind_of_plan() {
+            let w = wallet("move-and-payment-dialogs", words(0x71), true, m5_state(H5 + MARGIN, false, false));
+            let source = w.state.templates().unwrap().0.address;
+            guard(&w.net.utxos).insert(source.clone(), vec![utxo('a', 0, 500_000, H5)]);
+            for moving in [true, false] {
+                let plan = if moving {
+                    plan_move(&w, Kind::Schnorr, None).unwrap()
+                } else {
+                    block(plan_payment(&w.state, Kind::Schnorr, elsewhere(), "0.001".into())).unwrap()
+                };
+                let expected = if moving {
+                    crate::confirm::move_payment("en", plan.send, &source, &plan.to, plan.fee, false, false, Flags::default())
+                } else {
+                    crate::confirm::payment("en", plan.send, &plan.to, plan.fee, plan.change, false, false, Flags::default())
+                };
+                let mut seen = None;
+                let result = block(send_plan(&w.state, &plan.id, Some("en"), |dialog| {
+                    seen = Some(dialog);
+                    std::future::ready(false)
+                }));
+                assert_eq!(result.unwrap_err().code, "cancelled");
+                assert_eq!(seen.unwrap().body(), expected.body());
+            }
+            assert!(guard(&w.net.broadcasts).is_empty());
         }
 
         fn backup_wallet(label: &str, chain: Value) -> Wallet {

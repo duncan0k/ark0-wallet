@@ -1,14 +1,38 @@
 // The core's commands (src-tauri/src/app.rs), typed. A failed command rejects with { code }.
 import { invoke } from '@tauri-apps/api/core';
 
-export type Kind = 'schnorr' | 'mldsa44' | 'mixed' | 'pq2';
+export type Kind = 'schnorr' | 'mldsa44' | 'mixed' | 'slh1' | 'pq2';
 export type Path = 'schnorr' | 'mldsa44' | 'slhdsa128s';
-/** The three addresses with one output each; pq2 has one per index. */
+/** The fixed addresses with one output each; pq2 has one per index. */
 export type FixedKind = Exclude<Kind, 'pq2'>;
 
 export interface Status { exists: boolean; unlocked: boolean; legacy: boolean | null }
 
+export interface StandingTripwire {
+  outpoint: string;
+  unspent: boolean;
+  key: string | null;
+  key_sha256: string | null;
+  label: string | null;
+}
+
 export interface Chain {
+  pq2_spendable: boolean;
+  m4_listed: boolean | null;
+  source_not_upgraded: boolean;
+  m5_listed: boolean | null;
+  standing_height: number | null;
+  standing_tip: number | null;
+  standing_ec_disabled: boolean | null;
+  standing_mldsa_disabled: boolean | null;
+  standing_ec_tripwires: StandingTripwire[];
+  standing_mldsa_tripwires: StandingTripwire[];
+  standing_active: boolean;
+  e4_allowed: boolean;
+  e4_spendable: boolean;
+  c0_pq2_allowed: boolean;
+  m5_not_upgraded: boolean;
+  one_source: boolean;
   tip: number;
   tip_time: number | null;
   mldsa44_height: number | null;
@@ -60,6 +84,7 @@ export interface Pq2PlanView {
   staying_sats: number;
   change_address: string | null;
   change_blocked: boolean;
+  change_blocked_reason?: V2Blocked;
   /** The txid of the payment this one rebuilds ('' when that one was never sent). */
   rebuilt_from: string | null;
 }
@@ -76,11 +101,65 @@ export interface AccountView {
   complete: boolean;
 }
 
-export interface Overview { chain: Chain | null; problem: string | null; accounts: AccountView[]; pq2: Pq2View | null; fetched: number }
+export type V2Template = 'c0-pq2' | 'e4-hybrid3' | 'e2-pq2';
+export type V2Blocked = 'rescue_seed' | 'waiting' | 'book_unavailable' | 'use_unsaved' | 'scan_needed' | 'gap_limit';
+export type E4Blocked = 'source_not_upgraded' | 'one_source' | 'not_listed' | 'unknown_state' | 'waiting';
+
+export interface V2ScanProgress {
+  scanned: [number, number];
+  issued: [number, number];
+  scanned_height: [number, number];
+}
+
+export type V2Address = Omit<Pq2Address, 'mldsa44_fits'>;
+
+export interface V2TemplateView extends V2ScanProgress {
+  addresses: V2Address[];
+  spendable: number;
+  pending: number;
+  incoming: number;
+}
+
+export interface V2View {
+  template: V2Template | null;
+  current_address: string | null;
+  blocked: V2Blocked | null;
+  e4_blocked: E4Blocked | null;
+  e2pq2: boolean;
+  templates: Partial<Record<V2Template, V2TemplateView>>;
+  complete: boolean;
+}
+
+export interface V2NewAddress { template: V2Template; address: string; index: number }
+export interface V2ScanResult { found: number; templates: Record<V2Template, V2ScanProgress> }
+
+export interface V2PlanInput {
+  coin: Omit<Pq2Coin, 'status' | 'spending' | 'height'> & { height: number };
+  address: string;
+  template: V2Template;
+  chain: number;
+  index: number;
+  signature: Path;
+}
+
+export interface V2PlanView {
+  inputs: V2PlanInput[];
+  leaves: Partial<Record<V2Template, Path>>;
+  only_slh: boolean;
+  fallback_size: number;
+  change_address: string | null;
+  change_template: V2Template | null;
+  change_blocked: V2Blocked | null;
+}
+
+export interface MoveToView { template: V2Template; index: number }
+export type PaymentSource = Kind | 'v2';
+
+export interface Overview { v2: V2View; chain: Chain | null; problem: string | null; accounts: AccountView[]; pq2: Pq2View | null; fetched: number }
 
 export interface SendPlan {
   id: string;
-  from: Kind;
+  from: PaymentSource;
   signature: Path;
   to: string;
   send: number;
@@ -102,6 +181,8 @@ export interface SendPlan {
   one_source: boolean;
   sources_disagree: boolean;
   pq2: Pq2PlanView | null;
+  v2?: V2PlanView;
+  move_to?: MoveToView;
 }
 
 export type BroadcastResult =
@@ -116,7 +197,7 @@ export interface SendResult { result: BroadcastResult; txid: string; sign_ms: nu
 export interface Sent {
   txid: string;
   created: number;
-  from: Kind;
+  from: PaymentSource;
   to: string;
   send: number;
   fee: number;
@@ -146,7 +227,8 @@ export type CheckResult =
 export interface DrillResult { verdict: CheckResult; signature: Path; vsize: number; size: number; sign_ms: number }
 
 export interface InputCost { kind: Kind; signature: Path; signature_bytes: number; tx_vsize: number; tx_size: number }
-export interface AppInfo { version: string; api: string; explorer: string; faucet: string; target: string; fee_rate: number; costs: InputCost[] }
+export type V2InputCost = Omit<InputCost, 'kind'> & { template: V2Template };
+export interface AppInfo { version: string; api: string; explorer: string; faucet: string; target: string; fee_rate: number; costs: InputCost[]; v2_costs: V2InputCost[] }
 
 export interface Settings { language: 'auto' | 'zh-Hans' | 'zh-Hant' | 'en' | 'ja' | 'ko' | 'ru' | 'es'; auto_lock_minutes: number }
 
@@ -179,7 +261,11 @@ export const core = {
   overview: () => invoke<Overview>('overview'),
   planSend: (from: Kind, to: string, amount: string, address?: string, path?: Path) =>
     invoke<SendPlan>('plan_send', { from, to, amount, address: address ?? null, path: path ?? null }),
-  pq2NewAddress: () => invoke<{ address: string; index: number }>('pq2_new_address'),
+  v2NewAddress: (e2pq2: boolean) => invoke<V2NewAddress>('v2_new_address', { e2pq2 }),
+  v2SetE2pq2: (enabled: boolean) => invoke<void>('v2_set_e2pq2', { enabled }),
+  v2Scan: (wider: boolean) => invoke<V2ScanResult>('v2_scan', { wider }),
+  v2PlanSend: (to: string, amount: string, onlySlh: boolean) => invoke<SendPlan>('v2_plan_send', { to, amount, onlySlh }),
+  v2PlanMove: (from: Kind, address?: string) => invoke<SendPlan>('v2_plan_move', { from, address: address ?? null }),
   pq2Scan: (wider: boolean) => invoke<{ found: number; scanned: [number, number]; issued: [number, number] }>('pq2_scan', { wider }),
   planRebuild: (txid: string) => invoke<SendPlan>('plan_rebuild', { txid }),
   confirmSend: (id: string, locale: string) => invoke<SendResult>('confirm_send', { id, locale }),

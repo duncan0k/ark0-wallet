@@ -2,7 +2,7 @@
 // signing core's self-test.
 import type { ComponentChildren } from 'preact';
 import { useState } from 'preact/hooks';
-import { codeOf, core, type AppInfo, type SelftestReport, type Settings as SettingsData, type Status } from '../api';
+import { codeOf, core, type AppInfo, type SelftestReport, type Settings as SettingsData, type Status, type V2View } from '../api';
 import { Button, Card, Field, Modal, Mono, Notice, PasswordInput, StrengthMeter, useToast } from '../components';
 import { errorText, fill, locale, m, type Locale } from '../i18n';
 import { ms } from '../format';
@@ -20,9 +20,11 @@ const LANGUAGES: [Locale, string][] = [
   ['es', 'Español'],
 ];
 
-export function Settings({ settings, info, onSettings, onRemoved }: {
+export function Settings({ settings, info, v2, onV2Changed, onSettings, onRemoved }: {
   settings: SettingsData;
   info: AppInfo | null;
+  v2?: V2View;
+  onV2Changed: (enabled: boolean) => Promise<void>;
   onSettings: (s: SettingsData) => void;
   onRemoved: (s: Status) => void;
 }) {
@@ -55,6 +57,7 @@ export function Settings({ settings, info, onSettings, onRemoved }: {
           ))}
         </div>
       </Card>
+      {v2 && <E2Option enabled={v2.e2pq2} onChanged={onV2Changed} />}
       <Card title={st.security}>
         <div class="setting-rows">
           <SettingRow title={st.showRecovery} hint={st.showRecoveryHint} action={<Button onClick={() => setDialog('recovery')}>{m().common.show}</Button>} />
@@ -75,6 +78,34 @@ export function Settings({ settings, info, onSettings, onRemoved }: {
       {dialog === 'password' && <PasswordDialog onClose={() => setDialog(null)} />}
       {dialog === 'remove' && <RemoveDialog onClose={() => setDialog(null)} onRemoved={onRemoved} />}
     </div>
+  );
+}
+
+function E2Option({ enabled, onChanged }: { enabled: boolean; onChanged: (enabled: boolean) => Promise<void> }) {
+  const st = m().settings;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const change = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await core.v2SetE2pq2(!enabled);
+      await onChanged(!enabled);
+    } catch (err) {
+      setError(errorText(codeOf(err)));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Card title={st.e2Title}>
+      <div class="setting-row">
+        <p class="muted small" id="e2-option-help">{st.e2Body}</p>
+        <button class="btn btn-secondary btn-md" id="e2-option" role="switch" aria-label={st.e2Title}
+          aria-describedby="e2-option-help" aria-checked={enabled} disabled={busy} onClick={change}>{enabled ? st.e2On : st.e2Off}</button>
+      </div>
+      {error && <Notice tone="bad">{error}</Notice>}
+    </Card>
   );
 }
 

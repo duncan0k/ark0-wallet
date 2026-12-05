@@ -1,96 +1,123 @@
-// Receiving: one of the wallet's addresses, as text and as a QR code.
-import { useEffect, useState } from 'preact/hooks';
-import { codeOf, core, type AccountView, type FixedKind, type Overview, type Pq2View } from '../api';
-import { Button, CopyButton, Mono, Notice } from '../components';
+// Receiving addresses come from the core's latest answer.
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { codeOf, core, type Overview, type V2NewAddress, type V2Template } from '../api';
+import { Button, CopyButton, Mono, Notice, useToast } from '../components';
 import { errorText, m } from '../i18n';
 import { grouped } from '../format';
-import { ORDER, pq2Blocked } from './overview';
+import { openFaucet } from './overview';
 
-export function Receive({ data }: { data: Overview | null }) {
-  const shown = ORDER.map((k) => data?.accounts.find((a) => a.kind === k)).filter((a): a is AccountView => !!a && a.shown);
-  const [kind, setKind] = useState<FixedKind>('mldsa44');
-  const account = shown.find((a) => a.kind === kind) ?? shown[0];
+function templateText(template: V2Template): string {
+  const v = m().v2;
+  switch (template) {
+    case 'c0-pq2': return v.template_c0pq2;
+    case 'e4-hybrid3': return v.template_e4hybrid3;
+    case 'e2-pq2': return v.template_e2pq2;
+  }
+}
+
+function ReceivingAddress({ address, faucet }: { address: string; faucet: boolean }) {
   const [svg, setSvg] = useState<string | null>(null);
-
+  const toast = useToast();
   useEffect(() => {
-    setSvg(null);
-    if (account) core.qrSvg(account.address).then(setSvg).catch(() => setSvg(null));
-  }, [account?.address]);
+    let current = true;
+    core.qrSvg(address).then((result) => {
+      if (current) setSvg(result);
+    }).catch((err) => {
+      if (current) toast(errorText(codeOf(err)), 'bad');
+    });
+    return () => { current = false; };
+  }, [address]);
+  const openExplorer = async () => {
+    try {
+      await core.openPage('address', address);
+    } catch (err) {
+      toast(errorText(codeOf(err)), 'bad');
+    }
+  };
+  return (
+    <>
+      <div class="qr">{svg ? <div class="qr-svg" dangerouslySetInnerHTML={{ __html: svg }} /> : <div class="qr-placeholder" />}</div>
+      <div data-receiving-address={address}><Mono class="receive-address">{grouped(address)}</Mono></div>
+      <div class="row-actions">
+        <CopyButton text={address} label size="md" kind="secondary" />
+        <Button kind="ghost" icon="external" onClick={openExplorer}>{m().common.explorer}</Button>
+        {faucet && <Button kind="ghost" icon="drop" onClick={() => openFaucet(address, toast)}>{m().common.faucet}</Button>}
+      </div>
+    </>
+  );
+}
 
-  if (!data) return <div class="page"><div class="skeleton-card" /></div>;
-  if (!account) return <div class="page"><Notice tone="info">{m().send.nothingToSend}</Notice></div>;
+export function Receive({ data, legacy, onIssued }: {
+  data: Overview | null;
+  legacy: boolean;
+  onIssued: (address: V2NewAddress) => void;
+}) {
+  const v = m().v2;
+  const view = data?.v2;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [extra, setExtra] = useState<V2NewAddress | null>(null);
+  const issuing = useRef(false);
+  const active = useRef(true);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
 
+  const ask = async (e2pq2: boolean) => {
+    if (issuing.current) return;
+    issuing.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const answer = await core.v2NewAddress(e2pq2);
+      if (e2pq2) {
+        if (active.current) setExtra(answer);
+      } else {
+        onIssued(answer);
+      }
+    } catch (err) {
+      if (active.current) setError(codeOf(err));
+    } finally {
+      issuing.current = false;
+      if (active.current) setBusy(false);
+    }
+  };
+
+  const blocked = view?.blocked;
+  const blockedKey = blocked ? `blocked_${blocked}` as const : null;
+  const address = data?.problem ? null : view?.current_address;
+  const template = view?.template;
   return (
     <div class="page narrow">
-      <div class="segmented" role="tablist">
-        {shown.map((a) => (
-          <button role="tab" aria-selected={a.kind === account.kind} class={a.kind === account.kind ? 'on' : ''} onClick={() => setKind(a.kind)}>
-            {m().kinds[a.kind].title}
-          </button>
-        ))}
-      </div>
-      <section class="card receive-card">
-        <div class="qr">{svg ? <div class="qr-svg" dangerouslySetInnerHTML={{ __html: svg }} /> : <div class="qr-placeholder" />}</div>
-        <div class="receive-kind">
-          <span class="badge">{m().kinds[account.kind].badge}</span>
-          <p class="muted small">{m().kinds[account.kind].body}</p>
-        </div>
-        <Mono class="receive-address">{grouped(account.address)}</Mono>
-        <div class="row-actions">
-          <CopyButton text={account.address} label size="md" kind="secondary" />
-          <Button kind="ghost" icon="external" onClick={() => core.openPage('address', account.address)}>{m().common.explorer}</Button>
-        </div>
-        <Notice tone="info">{m().receive.hint}</Notice>
+      <section class="card receive-card" id="current-receiving">
+        <h3>{v.receiveTitle}</h3>
+        {address && template && <ReceivingAddress key={address} address={address} faucet />}
+        {template && !data?.problem && <p class="muted small" data-template={template}>{templateText(template)}</p>}
+        {template === 'c0-pq2' && !data?.problem && view?.e4_blocked && <p class="muted small">{v[`e4_${view.e4_blocked}`]}</p>}
+        {blockedKey ? <div data-message={`v2.${blockedKey}`}><Notice>{v[blockedKey]}</Notice></div> :
+          view && !data?.problem && <>
+            {!address && <p class="muted small">{v.noCurrent}</p>}
+            <Button id="new-receiving" kind="primary" icon="plus" busy={busy} onClick={() => ask(false)}>{v.newAddress}</Button>
+            <p class="muted small">{v.newHint}</p>
+          </>}
+        <Notice>{v.twoPlaces}</Notice>
+        {legacy && <div data-message="v2.loginNote"><Notice tone="warn">{v.loginNote}</Notice></div>}
       </section>
-      {data.pq2 && <Pq2Receive pq2={data.pq2} />}
+      {view?.e2pq2 && !data?.problem && blocked !== 'rescue_seed' && (
+        <section class="card receive-card" id="e2-receiving">
+          <h3>{v.e2Title}</h3>
+          <p class="muted small">{v.template_e2pq2}</p>
+          {extra && <>
+            <ReceivingAddress key={extra.address} address={extra.address} faucet={false} />
+            <Notice>{v.e2Hint}</Notice>
+          </>}
+          <Button id="new-e2" icon="plus" busy={busy} onClick={() => ask(true)}>{v.e2New}</Button>
+        </section>
+      )}
+      {error && <div role="alert" data-error={error}><Notice tone="bad">{errorText(error)}</Notice></div>}
+      <p class="muted small">{v.oldElsewhere}</p>
     </div>
   );
 }
 
-/**
- * A pq2 address is shown once, when asked for: the core records it as handed out before it answers, and
- * never gives it again. Until one may be handed out, this says why not yet.
- */
-function Pq2Receive({ pq2 }: { pq2: Pq2View }) {
-  const p = m().pq2;
-  const [address, setAddress] = useState<string | null>(null);
-  const [svg, setSvg] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const blocked = pq2Blocked(pq2);
-  const ask = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const a = await core.pq2NewAddress();
-      setAddress(a.address);
-      core.qrSvg(a.address).then(setSvg).catch(() => setSvg(null));
-    } catch (err) {
-      setError(errorText(codeOf(err)));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <section class="card receive-card">
-      <div class="receive-kind">
-        <span class="badge">{m().kinds.pq2.badge}</span>
-        <p class="muted small">{m().kinds.pq2.body}</p>
-      </div>
-      {blocked ? (
-        <Notice tone={pq2.blocked === 'legacy' ? 'warn' : 'info'}>{blocked}</Notice>
-      ) : address ? (
-        <>
-          <div class="qr">{svg ? <div class="qr-svg" dangerouslySetInnerHTML={{ __html: svg }} /> : <div class="qr-placeholder" />}</div>
-          <Mono class="receive-address">{grouped(address)}</Mono>
-          <div class="row-actions"><CopyButton text={address} label size="md" kind="secondary" /></div>
-          <Notice tone="warn">{p.shownOnce}</Notice>
-        </>
-      ) : (
-        <p class="muted small">{p.newHint}</p>
-      )}
-      {!blocked && <div class="row-actions"><Button kind={address ? 'ghost' : 'primary'} icon="plus" busy={busy} onClick={ask}>{p.newAddress}</Button></div>}
-      {error && <Notice tone="bad">{error}</Notice>}
-    </section>
-  );
-}

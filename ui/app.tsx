@@ -3,7 +3,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useErrorBoundary, useRef, useState } from 'preact/hooks';
-import { core, type AppInfo, type Overview as OverviewData, type Settings as SettingsData, type Status } from './api';
+import { core, type AppInfo, type Overview as OverviewData, type Settings as SettingsData, type Status, type V2NewAddress } from './api';
 import { Brand, Button, Icon, ToastHost } from './components';
 import { brand, Logo } from './brand';
 import { applyLanguage, m } from './i18n';
@@ -14,6 +14,7 @@ import { CreateFlow, Frame, RestoreFlow, Unlock, Welcome } from './screens/onboa
 import { Overview } from './screens/overview';
 import { Receive } from './screens/receive';
 import { Send } from './screens/send';
+import { useAddressScans } from './scans';
 import { Settings } from './screens/settings';
 
 type Screen = 'overview' | 'send' | 'receive' | 'activity' | 'drill' | 'settings';
@@ -94,21 +95,52 @@ function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsDa
   const [version, setVersion] = useState(0);
   const lastTouch = useRef(0);
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      setData(await core.overview());
-    } catch (err) {
-      if ((err as { code?: string }).code === 'locked') onStatus(await core.status());
-    } finally {
-      setLoading(false);
+  const inFlight = useRef<Promise<OverviewData | null> | null>(null);
+  const refresh = useCallback(async (fresh = false): Promise<OverviewData | null> => {
+    if (inFlight.current) {
+      if (!fresh) return inFlight.current;
+      await inFlight.current;
+      if (inFlight.current) return inFlight.current;
     }
-  }, []);
+    setLoading(true);
+    const request = core.overview().then((answer) => {
+      setData(answer);
+      return answer;
+    }).catch(async (err) => {
+      if ((err as { code?: string }).code === 'locked') onStatus(await core.status());
+      return null;
+    }).finally(() => {
+      inFlight.current = null;
+      setLoading(false);
+    });
+    inFlight.current = request;
+    return request;
+  }, [onStatus]);
+  const refreshAfterChange = useCallback(() => refresh(true), [refresh]);
+  const scans = useAddressScans(data, refreshAfterChange);
+  const refreshAfterE2Change = async () => {
+    await refreshAfterChange();
+  };
+
+  const onIssued = (answer: V2NewAddress) => {
+    setData((latest) => {
+      if (!latest || latest.problem || (latest.v2.blocked && !latest.v2.current_address)) return latest;
+      return {
+        ...latest,
+        v2: {
+          ...latest.v2,
+          template: answer.template,
+          current_address: answer.address,
+          e4_blocked: latest.v2.template === answer.template ? latest.v2.e4_blocked : null,
+        },
+      };
+    });
+  };
 
   useEffect(() => {
     core.appInfo().then(setInfo);
     refresh();
-    const timer = setInterval(refresh, REFRESH_MS);
+    const timer = setInterval(() => refresh(), REFRESH_MS);
     // Use of the window keeps the wallet unlocked; reported at most every 20 seconds.
     const onUse = () => {
       const now = Date.now();
@@ -139,7 +171,7 @@ function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsDa
         <Brand />
         <nav class="nav">
           {NAV.map((n) => (
-            <button class={`nav-item${screen === n.id ? ' on' : ''}`} onClick={() => setScreen(n.id)} aria-current={screen === n.id ? 'page' : undefined}>
+            <button data-screen={n.id} class={`nav-item${screen === n.id ? ' on' : ''}`} onClick={() => setScreen(n.id)} aria-current={screen === n.id ? 'page' : undefined}>
               <Icon name={n.icon} />
               <span>{m().nav[n.id]}</span>
             </button>
@@ -161,15 +193,15 @@ function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsDa
           <h1>{title}</h1>
           <div class="topbar-actions">
             <span class="testnet-pill" title={m().app.testnet}>{m().app.testnetShort}</span>
-            <Button kind="ghost" size="sm" icon="refresh" busy={loading} onClick={() => { refresh(); setVersion((v) => v + 1); }} title={m().common.refresh} />
+            <Button id="refresh-overview" kind="ghost" size="sm" icon="refresh" busy={loading} onClick={() => { refresh(); setVersion((v) => v + 1); }} title={m().common.refresh} />
           </div>
         </header>
-        {screen === 'overview' && <Overview data={data} legacy={legacy} loading={loading} onRetry={refresh} onSend={() => setScreen('send')} onReceive={() => setScreen('receive')} />}
-        {screen === 'send' && <Send data={data} info={info} onSent={() => { refresh(); setVersion((v) => v + 1); }} onActivity={() => setScreen('activity')} />}
-        {screen === 'receive' && <Receive data={data} />}
+        {screen === 'overview' && <Overview data={data} legacy={legacy} loading={loading} onRetry={refresh} onMoved={refreshAfterChange} scans={scans} onActivity={() => setScreen('activity')} onSend={() => setScreen('send')} onReceive={() => setScreen('receive')} />}
+        {screen === 'send' && <Send data={data} info={info} onSent={() => { refreshAfterChange(); setVersion((v) => v + 1); }} onActivity={() => setScreen('activity')} />}
+        {screen === 'receive' && <Receive data={data} legacy={legacy} onIssued={onIssued} />}
         {screen === 'activity' && <Activity info={info} version={version} />}
         {screen === 'drill' && <Drill data={data} legacy={legacy} />}
-        {screen === 'settings' && <Settings settings={settings} info={info} onSettings={onSettings} onRemoved={onStatus} />}
+        {screen === 'settings' && <Settings settings={settings} info={info} v2={data?.problem ? undefined : data?.v2} onV2Changed={refreshAfterE2Change} onSettings={onSettings} onRemoved={onStatus} />}
         <footer class="content-foot">{m().app.testnet}</footer>
       </main>
     </div>

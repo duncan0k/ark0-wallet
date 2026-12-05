@@ -55,6 +55,7 @@ export function Brand({ size = 30 }: { size?: number }) {
 // ---- controls ----
 
 type ButtonProps = {
+  id?: string;
   kind?: 'primary' | 'secondary' | 'ghost' | 'danger';
   size?: 'md' | 'lg' | 'sm';
   icon?: string;
@@ -67,9 +68,9 @@ type ButtonProps = {
   block?: boolean;
 };
 
-export function Button({ kind = 'secondary', size = 'md', icon, busy, disabled, type = 'button', onClick, children, title, block }: ButtonProps) {
+export function Button({ id, kind = 'secondary', size = 'md', icon, busy, disabled, type = 'button', onClick, children, title, block }: ButtonProps) {
   return (
-    <button type={type} class={`btn btn-${kind} btn-${size}${block ? ' btn-block' : ''}${children === undefined ? ' btn-icon' : ''}`} disabled={disabled || busy} onClick={onClick} title={title} aria-busy={busy}>
+    <button id={id} type={type} class={`btn btn-${kind} btn-${size}${block ? ' btn-block' : ''}${children === undefined ? ' btn-icon' : ''}`} disabled={disabled || busy} onClick={onClick} title={title} aria-busy={busy}>
       {busy ? <Spinner /> : icon ? <Icon name={icon} size={size === 'sm' ? 15 : 17} /> : null}
       {children !== undefined && <span>{children}</span>}
     </button>
@@ -181,7 +182,7 @@ export async function copyText(text: string): Promise<boolean> {
   }
 }
 
-export function CopyButton({ text, label, size = 'sm', kind = 'ghost' }: { text: string; label?: boolean; size?: 'sm' | 'md'; kind?: 'ghost' | 'secondary' }) {
+export function CopyButton({ id, text, label, size = 'sm', kind = 'ghost' }: { id?: string; text: string; label?: boolean; size?: 'sm' | 'md'; kind?: 'ghost' | 'secondary' }) {
   const [done, setDone] = useState(false);
   const toast = useToast();
   const copy = async () => {
@@ -194,7 +195,7 @@ export function CopyButton({ text, label, size = 'sm', kind = 'ghost' }: { text:
     }
   };
   return (
-    <Button kind={kind} size={size} icon={done ? 'check' : 'copy'} onClick={copy} title={m().common.copy}>
+    <Button id={id} kind={kind} size={size} icon={done ? 'check' : 'copy'} onClick={copy} title={m().common.copy}>
       {label ? (done ? m().common.copied : m().common.copy) : undefined}
     </Button>
   );

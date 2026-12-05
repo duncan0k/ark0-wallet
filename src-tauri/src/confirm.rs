@@ -201,11 +201,29 @@ pub fn drill(locale: &str, amount: u64, fee: u64) -> Dialog {
 
 /// The confirmation of a payment, with an optional caution about earlier payments.
 pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution: bool, caution_mined: bool, sources: Flags) -> Dialog {
+    transfer_dialog(locale, send, to, fee, change, caution, caution_mined, sources, None)
+}
+
+fn transfer_dialog(
+    locale: &str, send: u64, to: &str, fee: u64, change: u64, caution: bool, caution_mined: bool,
+    sources: Flags, move_from: Option<&str>,
+) -> Dialog {
     let (send, fee, change_text) = (coins(send), coins(fee), coins(change));
+    // The two dialogs share each language's payment cautions.
+    macro_rules! body {
+        ($payment:literal, $change:expr, $earlier:expr, $one:expr, $disagree:expr) => {
+            if let Some(from) = move_from {
+                let cautions = [$earlier, $one, $disagree].concat();
+                format!("Move {send} test coins\nfrom your old address\n{from}\nto your new address\n{to}\n\nFee {fee} test coins.\n\n{cautions}Once confirmed it is signed and sent, and cannot be undone.")
+            } else {
+                format!($payment, $change, $earlier, $one, $disagree, send = send, to = to, fee = fee)
+            }
+        };
+    }
     match locale {
         "zh-Hans" => Dialog {
             title: "确认转出",
-            body: format!(
+            body: body!(
                 "转出 {send} 测试币\n收款地址：\n{to}\n\n手续费 {fee} 测试币{}。\n\n{}{}{}确认后立即签名并发出，无法撤回。",
                 if change > 0 { format!("，找零 {change_text} 测试币回到你的地址") } else { String::new() },
                 if caution && caution_mined { "注意：之前有一笔转账已经打包进区块，钱包还在核对；这一笔会在它之外另行支付。\n\n" }
@@ -218,7 +236,7 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
         },
         "zh-Hant" => Dialog {
             title: "確認轉出",
-            body: format!(
+            body: body!(
                 "轉出 {send} 測試幣\n收款地址：\n{to}\n\n手續費 {fee} 測試幣{}。\n\n{}{}{}確認後立即簽章並發出，無法撤回。",
                 if change > 0 { format!("，找零 {change_text} 測試幣回到你的地址") } else { String::new() },
                 if caution && caution_mined { "注意：之前有一筆轉帳已經寫入區塊，錢包還在核對；這一筆會在它之外另行支付。\n\n" }
@@ -231,7 +249,7 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
         },
         "ja" => Dialog {
             title: "送金の確認",
-            body: format!(
+            body: body!(
                 "{send} テストコインを送金\n送金先アドレス：\n{to}\n\n手数料は {fee} テストコインです{}。\n\n{}{}{}確定すると、すぐに署名して送信され、取り消すことはできません。",
                 if change > 0 { format!("。おつりの {change_text} テストコインはあなたのアドレスに戻ります") } else { String::new() },
                 if caution && caution_mined { "注意：以前の送金はすでにブロックに取り込まれており、ウォレットが検証中です。この送金は、それとは別に支払われます。\n\n" }
@@ -244,7 +262,7 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
         },
         "ko" => Dialog {
             title: "송금 확인",
-            body: format!(
+            body: body!(
                 "{send} 테스트 코인을 보냅니다\n받는 주소:\n{to}\n\n수수료는 {fee} 테스트 코인입니다{}.\n\n{}{}{}확인하면 바로 서명해 보내며, 되돌릴 수 없습니다.",
                 if change > 0 { format!(". 잔돈 {change_text} 테스트 코인은 내 주소로 돌아옵니다") } else { String::new() },
                 if caution && caution_mined { "주의: 이전 송금은 이미 블록에 포함되었으며 지갑이 아직 검증 중입니다. 이번 송금은 그 송금에 더해 따로 지급됩니다.\n\n" }
@@ -257,7 +275,7 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
         },
         "ru" => Dialog {
             title: "Подтверждение перевода",
-            body: format!(
+            body: body!(
                 "Сумма перевода в тестовых монетах: {send}\nАдрес получателя:\n{to}\n\nКомиссия в тестовых монетах: {fee}{}.\n\n{}{}{}После подтверждения перевод будет сразу подписан и отправлен; отменить его будет нельзя.",
                 if change > 0 { format!("; сдача, которая вернётся на ваш адрес: {change_text}") } else { String::new() },
                 if caution && caution_mined { "Внимание: более ранний перевод уже включён в блок, и кошелёк ещё проверяет его; этот перевод уйдёт в дополнение к нему.\n\n" }
@@ -270,7 +288,7 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
         },
         "es" => Dialog {
             title: "Confirmar la transferencia",
-            body: format!(
+            body: body!(
                 "Cantidad a enviar en monedas de prueba: {send}\nDirección de destino:\n{to}\n\nComisión en monedas de prueba: {fee}{}.\n\n{}{}{}Al confirmar, se firmará y se enviará de inmediato, y no se podrá deshacer.",
                 if change > 0 { format!("; cambio que vuelve a tu dirección: {change_text}") } else { String::new() },
                 if caution && caution_mined { "Atención: una transferencia anterior ya está en un bloque y la billetera aún la comprueba; esta se pagaría además de aquella.\n\n" }
@@ -283,7 +301,7 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
         },
         _ => Dialog {
             title: "Confirm the payment",
-            body: format!(
+            body: body!(
                 "Send {send} test coins\nto\n{to}\n\nFee {fee} test coins{}.\n\n{}{}{}Once confirmed it is signed and sent, and cannot be undone.",
                 if change > 0 { format!("; {change_text} test coins come back to your address as change") } else { String::new() },
                 if caution && caution_mined { "Note: an earlier payment is already in a block and the wallet is still checking it; this one would be paid on top of it.\n\n" }
@@ -292,6 +310,55 @@ pub fn payment(locale: &str, send: u64, to: &str, fee: u64, change: u64, caution
                 if sources.disagree { "Note: the two nodes disagree.\n\n" } else { "" }
             ),
             ok: "Sign and send",
+            cancel: "Cancel",
+        },
+    }
+}
+
+/// The confirmation of a move from one old address to a new change address.
+pub fn move_payment(locale: &str, send: u64, from: &str, to: &str, fee: u64, caution: bool, caution_mined: bool, sources: Flags) -> Dialog {
+    let body = transfer_dialog(locale, send, to, fee, 0, caution, caution_mined, sources, Some(from)).body;
+    match locale {
+        "zh-Hans" => Dialog {
+            title: "Confirm the move",
+            body,
+            ok: "Sign and move",
+            cancel: "Cancel",
+        },
+        "zh-Hant" => Dialog {
+            title: "Confirm the move",
+            body,
+            ok: "Sign and move",
+            cancel: "Cancel",
+        },
+        "ja" => Dialog {
+            title: "Confirm the move",
+            body,
+            ok: "Sign and move",
+            cancel: "Cancel",
+        },
+        "ko" => Dialog {
+            title: "Confirm the move",
+            body,
+            ok: "Sign and move",
+            cancel: "Cancel",
+        },
+        "ru" => Dialog {
+            title: "Confirm the move",
+            body,
+            ok: "Sign and move",
+            cancel: "Cancel",
+        },
+        "es" => Dialog {
+            title: "Confirm the move",
+            body,
+            ok: "Sign and move",
+            cancel: "Cancel",
+        },
+        _ => Dialog {
+            title: "Confirm the move",
+            body,
+            ok: "Sign and move",
             cancel: "Cancel",
         },
     }
@@ -550,6 +617,39 @@ mod tests {
                             assert!(at < dialog.body.find(closing).unwrap());
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn move_dialogs_show_both_addresses_the_amount_fee_and_each_caution() {
+        for locale in ["zh-Hans", "zh-Hant", "en", "ja", "ko", "ru", "es"] {
+            let plain = payment(locale, 150_000_000, "tb1znew", 2090, 0, false, false, Flags::default());
+            let mut notes = Vec::new();
+            for (caution, mined, one_source, disagree) in [
+                (true, false, false, false),
+                (true, true, false, false),
+                (false, false, true, false),
+                (false, false, false, true),
+            ] {
+                let flags = Flags { one_source, disagree };
+                let warned = payment(locale, 150_000_000, "tb1znew", 2090, 0, caution, mined, flags);
+                let note = warned.body().split("\n\n").find(|part| !plain.body().contains(part)).unwrap().to_string();
+                notes.push(note);
+            }
+            for (caution, mined, one_source, disagree) in [
+                (false, false, false, false),
+                (true, false, true, true),
+                (true, true, true, true),
+            ] {
+                let flags = Flags { one_source, disagree };
+                let dialog = move_payment(locale, 150_000_000, "tb1zold", "tb1znew", 2090, caution, mined, flags);
+                for figure in ["Move 1.5 test coins", "from your old address\ntb1zold", "to your new address\ntb1znew", "Fee 0.0000209 test coins."] {
+                    assert!(dialog.body().contains(figure), "{locale}: {figure}");
+                }
+                for (note, expected) in notes.iter().zip([caution && !mined, caution && mined, one_source, disagree]) {
+                    assert_eq!(dialog.body().contains(note.as_str()), expected, "{locale}: {note}");
                 }
             }
         }
