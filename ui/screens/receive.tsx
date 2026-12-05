@@ -47,10 +47,10 @@ function ReceivingAddress({ address, faucet }: { address: string; faucet: boolea
   );
 }
 
-export function Receive({ data, legacy, onIssued }: {
+export function Receive({ data, legacy, issueAddress }: {
   data: Overview | null;
   legacy: boolean;
-  onIssued: (address: V2NewAddress) => void;
+  issueAddress: () => Promise<void>;
 }) {
   const v = m().v2;
   const view = data?.v2;
@@ -70,11 +70,11 @@ export function Receive({ data, legacy, onIssued }: {
     setBusy(true);
     setError(null);
     try {
-      const answer = await core.v2NewAddress(e2pq2);
       if (e2pq2) {
+        const answer = await core.v2NewAddress(true);
         if (active.current) setExtra(answer);
       } else {
-        onIssued(answer);
+        await issueAddress();
       }
     } catch (err) {
       if (active.current) setError(codeOf(err));

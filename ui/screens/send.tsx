@@ -1,6 +1,6 @@
 // Sending: choose an address, a destination and an amount; the core plans it, the user reviews the plan,
 // and only that plan is signed and sent. Beside the form, what the chosen address's signature costs.
-import { useRef, useState } from 'preact/hooks';
+import { useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { codeOf, core, type AppInfo, type Kind, type PaymentSource, type V2PlanView, type V2Template, type Overview, type Path, type SendPlan, type SendResult } from '../api';
 import { Amount, Button, CompareBars, CopyButton, Field, Icon, Modal, Mono, Notice, useToast } from '../components';
 import { errorText, fill, locale, m } from '../i18n';
@@ -40,32 +40,36 @@ export function Send({ data, info, onSent, onActivity, preferred }: {
   const [onlySlh, setOnlySlh] = useState(false);
   const [rebuilt, setRebuilt] = useState<'unsent' | 'refused' | null>(null);
   const planning = useRef(false);
+  const active = useRef(true);
   const [leaf, setLeaf] = useState<Path>('slhdsa128s');
   const [to, setTo] = useState('');
   const [amount, setAmount] = useState('');
   const [all, setAll] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [plan, setPlan] = useState<SendPlan | null>(null);
+  const [reviewed, setReviewed] = useState<{ plan: SendPlan; all: boolean } | null>(null);
   const [resultFromV2, setResultFromV2] = useState(false);
   const [result, setResult] = useState<SendResult | null>(null);
   const toInput = useRef<HTMLInputElement>(null);
   const toast = useToast();
+  useLayoutEffect(() => () => {
+    active.current = false;
+  }, []);
 
   const afterConfirm = (answer: SendResult) => {
-    setPlan(answer.rebuilt);
+    setReviewed(answer.rebuilt && reviewed ? { ...reviewed, plan: answer.rebuilt } : null);
     setRebuilt(answer.rebuilt?.v2 ? (answer.txid ? 'refused' : 'unsent') : null);
     if (!answer.rebuilt) {
-      setResultFromV2(plan?.from === 'v2');
+      setResultFromV2(reviewed?.plan.from === 'v2');
       setResult(answer);
     }
     onSent();
   };
   const closeReview = () => {
-    setPlan(null);
+    setReviewed(null);
     setRebuilt(null);
   };
-  const dialog = plan && <ReviewDialog key={plan.id} plan={plan} all={all} rebuilt={rebuilt} onClose={closeReview} onSent={afterConfirm} />;
+  const dialog = reviewed && <ReviewDialog key={reviewed.plan.id} plan={reviewed.plan} all={reviewed.all} rebuilt={rebuilt} onClose={closeReview} onSent={afterConfirm} />;
 
   if (result) {
     return (
@@ -96,21 +100,22 @@ export function Send({ data, info, onSent, onActivity, preferred }: {
 
   const review = async (e: Event) => {
     e.preventDefault();
-    if (planning.current || plan || !to.trim() || (!all && !amount.trim())) return;
+    if (planning.current || reviewed || !to.trim() || (!all && !amount.trim())) return;
     planning.current = true;
     setBusy(true);
     setError(null);
     const destination = to.trim();
     const value = all ? 'all' : amount.trim();
+    const submittedAll = value === 'all';
     try {
       const answer = source.kind === 'v2'
         ? await core.v2PlanSend(destination, value, onlySlh)
         : await core.planSend(source.kind, destination, value, pq2 ? source.address : undefined, chosen);
-      setPlan(answer);
+      setReviewed({ plan: answer, all: submittedAll });
     } catch (err) {
       const code = codeOf(err);
       setError(errorText(code));
-      if (source.kind === 'v2' && !all && code === 'too_large') {
+      if (active.current && source.kind === 'v2' && !submittedAll && code === 'too_large') {
         try {
           const maximum = await core.v2PlanSend(destination, 'all', onlySlh);
           setError(fill(m().send.tooLargeMax, { amount: withUnit(maximum.send) }));
@@ -348,7 +353,7 @@ export function ReviewDialog({ plan, all, moveFrom, rebuilt, onClose, onSent }: 
       )}
       {plan.to_self && <Notice tone="info">{s.toSelf}</Notice>}
       {plan.left > 0 && <Notice tone="warn">{fill(move ? m().move.left : s.leftOut, { n: plan.left })}</Notice>}
-      {(all || move) && plan.truncated && <Notice tone="warn">{s.truncatedAll}</Notice>}
+      {(all || move) && plan.truncated && <div data-message="send.truncatedAll"><Notice tone="warn">{s.truncatedAll}</Notice></div>}
       {plan.went_out && <Notice tone="warn">{plan.went_out_mined ? s.wentOutMined : s.wentOut}</Notice>}
       {plan.unclear_elsewhere && <Notice tone="warn">{plan.elsewhere_mined ? s.minedElsewhere : s.unclearElsewhere}</Notice>}
       {plan.unrecorded && <Notice tone="warn">{s.unrecorded}</Notice>}

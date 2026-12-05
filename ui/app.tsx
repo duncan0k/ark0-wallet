@@ -3,7 +3,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { useCallback, useEffect, useErrorBoundary, useRef, useState } from 'preact/hooks';
-import { core, type AppInfo, type Overview as OverviewData, type Settings as SettingsData, type Status, type V2NewAddress } from './api';
+import { core, type AppInfo, type Overview as OverviewData, type Settings as SettingsData, type Status } from './api';
 import { Brand, Button, Icon, ToastHost } from './components';
 import { brand, Logo } from './brand';
 import { applyLanguage, m } from './i18n';
@@ -95,6 +95,7 @@ function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsDa
   const [version, setVersion] = useState(0);
   const lastTouch = useRef(0);
 
+  const appliedOverviews = useRef(0);
   const inFlight = useRef<Promise<OverviewData | null> | null>(null);
   const refresh = useCallback(async (fresh = false): Promise<OverviewData | null> => {
     if (inFlight.current) {
@@ -104,6 +105,7 @@ function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsDa
     }
     setLoading(true);
     const request = core.overview().then((answer) => {
+      appliedOverviews.current += 1;
       setData(answer);
       return answer;
     }).catch(async (err) => {
@@ -122,7 +124,13 @@ function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsDa
     await refreshAfterChange();
   };
 
-  const onIssued = (answer: V2NewAddress) => {
+  const issueAddress = async () => {
+    const before = appliedOverviews.current;
+    const answer = await core.v2NewAddress(false);
+    if (appliedOverviews.current !== before) {
+      void refresh(true);
+      return;
+    }
     setData((latest) => {
       if (!latest || latest.problem || (latest.v2.blocked && !latest.v2.current_address)) return latest;
       return {
@@ -198,7 +206,7 @@ function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsDa
         </header>
         {screen === 'overview' && <Overview data={data} legacy={legacy} loading={loading} onRetry={refresh} onMoved={refreshAfterChange} scans={scans} onActivity={() => setScreen('activity')} onSend={() => setScreen('send')} onReceive={() => setScreen('receive')} />}
         {screen === 'send' && <Send data={data} info={info} onSent={() => { refreshAfterChange(); setVersion((v) => v + 1); }} onActivity={() => setScreen('activity')} />}
-        {screen === 'receive' && <Receive data={data} legacy={legacy} onIssued={onIssued} />}
+        {screen === 'receive' && <Receive data={data} legacy={legacy} issueAddress={issueAddress} />}
         {screen === 'activity' && <Activity info={info} version={version} />}
         {screen === 'drill' && <Drill data={data} legacy={legacy} />}
         {screen === 'settings' && <Settings settings={settings} info={info} v2={data?.problem ? undefined : data?.v2} onV2Changed={refreshAfterE2Change} onSettings={onSettings} onRemoved={onStatus} />}

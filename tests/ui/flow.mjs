@@ -299,6 +299,65 @@ await test('Receive uses the latest address answer, including a template switch 
   assert(await page.locator('#e2-receiving [data-receiving-address]').count() === 0, 'e2 address is local to the Receive screen');
 });
 
+await test('a late receiving answer refreshes an overview that switched templates', async (browser) => {
+  const view = structuredClone(overview);
+  view.v2.template = 'e4-hybrid3';
+  view.v2.e4_blocked = null;
+  view.v2.current_address = addr('h');
+  const lateAddress = addr('n');
+  let finishIssue;
+  const issue = new Promise((resolve) => {
+    finishIssue = resolve;
+  });
+  const { page, calls } = await open(browser, (cmd) => {
+    if (cmd === 'overview') return view;
+    if (cmd === 'v2_new_address') return issue;
+    return common(cmd);
+  });
+
+  const card = page.locator('#current-receiving');
+  await navigate(page, 'receive');
+  await readReceiving(page, 'current-receiving', addr('h'));
+  await card.locator('[data-template="e4-hybrid3"]').waitFor();
+  await page.locator('#new-receiving').click();
+  await page.waitForFunction(() => window.__calls.some(([cmd, args]) => cmd === 'v2_new_address' && args.e2pq2 === false));
+
+  view.v2.template = 'c0-pq2';
+  view.v2.e4_blocked = 'one_source';
+  view.v2.current_address = addr('c');
+  await page.locator('#refresh-overview').click();
+  await readReceiving(page, 'current-receiving', addr('c'));
+  await card.locator('[data-template="c0-pq2"]').waitFor();
+
+  await page.evaluate((address) => {
+    const selector = '[data-receiving-address="' + address + '"]';
+    const matches = (element) => element.matches(selector) || !!element.querySelector(selector);
+    window.__lateAddressSeen = !!document.querySelector(selector);
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === 'attributes' && (record.oldValue === address || matches(record.target))) {
+          window.__lateAddressSeen = true;
+        }
+        for (const node of record.addedNodes) {
+          if (node instanceof Element && matches(node)) window.__lateAddressSeen = true;
+        }
+      }
+    });
+    observer.observe(document.body, {
+      subtree: true, childList: true, attributes: true, attributeOldValue: true,
+      attributeFilter: ['data-receiving-address'],
+    });
+  }, lateAddress);
+  const beforeRelease = (await calls()).length;
+  view.v2.current_address = addr('r');
+  finishIssue({ index: 3, address: lateAddress, template: 'e4-hybrid3' });
+
+  await readReceiving(page, 'current-receiving', addr('r'));
+  assert((await calls()).slice(beforeRelease).includes('overview'), 'requests a fresh overview after the issuance answer');
+  assert(await card.locator('[data-template="c0-pq2"]').count() === 1, 'shows the refreshed overview template');
+  assert(!(await page.evaluate(() => window.__lateAddressSeen)), 'never renders the late address');
+});
+
 await test('old addresses keep copy and review a move before confirming it', async (browser) => {
   const view = structuredClone(overview);
   const old = view.accounts[1];
@@ -400,6 +459,110 @@ await test('a version 2 payment uses only SLH, quotes the maximum, and reviews a
   assert(confirmations.join(',') === 'payment,rebuild', 'confirms each reviewed plan by its own id');
 });
 
+await test('leaving Send skips the maximum quote for a pending refusal', async (browser) => {
+  const view = structuredClone(overview);
+  view.v2.templates['c0-pq2'] = v2Template({ spendable: 200000 });
+  let finishPlan;
+  const pendingPlan = new Promise((resolve) => {
+    finishPlan = resolve;
+  });
+  const { page } = await open(browser, (cmd, args) => {
+    if (cmd === 'overview') return view;
+    if (cmd === 'v2_plan_send') return args.amount === 'all' ? v2Payment('maximum') : pendingPlan;
+    return common(cmd);
+  });
+
+  await page.evaluate(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (cmd, args) => {
+      if (cmd !== 'v2_plan_send' || args.amount !== '0.002') return invoke(cmd, args);
+      try {
+        return await invoke(cmd, args);
+      } finally {
+        // Check on the next frame, after Send has had a chance to handle the refusal.
+        requestAnimationFrame(() => {
+          window.__refusalDelivered = true;
+        });
+      }
+    };
+  });
+
+  await navigate(page, 'send');
+  await page.locator('[data-source="v2"][aria-checked="true"]').waitFor();
+  await page.locator('#to').fill(addr('t'));
+  await page.locator('#amount').fill('0.002');
+  await page.locator('#plan-payment').click();
+  await page.waitForFunction(() => window.__calls.some(([cmd, args]) => cmd === 'v2_plan_send' && args.amount === '0.002'));
+  await navigate(page, 'overview');
+  await page.locator('#plan-payment').waitFor({ state: 'detached' });
+  finishPlan({ __reject: { code: 'too_large' } });
+
+  await page.waitForFunction(() => window.__refusalDelivered);
+  const quoted = await page.evaluate(() => window.__calls.some(([cmd, args]) => cmd === 'v2_plan_send' && args.amount === 'all'));
+  assert(!quoted, 'does not ask for an all plan after leaving Send');
+});
+
+await test('typing all with Max off shows the original refusal without a maximum quote', async (browser) => {
+  const view = structuredClone(overview);
+  view.v2.templates['c0-pq2'] = v2Template({ spendable: 200000 });
+  const requests = [];
+  const { page } = await open(browser, (cmd, args) => {
+    if (cmd === 'overview') return view;
+    if (cmd === 'v2_plan_send') {
+      requests.push(args.amount);
+      if (requests.length === 1) return { __reject: { code: 'too_large' } };
+      return v2Payment('maximum');
+    }
+    return common(cmd);
+  });
+
+  await navigate(page, 'send');
+  await page.locator('[data-source="v2"][aria-checked="true"]').waitFor();
+  await page.locator('#to').fill(addr('t'));
+  await page.locator('#amount').fill('all');
+  await page.locator('#plan-payment').click();
+  await page.locator('#plan-payment:enabled').waitFor();
+
+  assert(requests.length === 1 && requests[0] === 'all', 'submits all exactly once');
+  const error = await page.locator('#send-error').textContent();
+  assert(error.trim() === 'The coins needed do not fit in one transaction', 'shows the too_large refusal text');
+});
+
+await test('turning Max off during planning keeps the warning for the submitted all amount', async (browser) => {
+  const view = structuredClone(overview);
+  view.v2.templates['c0-pq2'] = v2Template({ spendable: 200000 });
+  let finishPlan;
+  const pendingPlan = new Promise((resolve) => {
+    finishPlan = resolve;
+  });
+  const { page } = await open(browser, (cmd) => {
+    if (cmd === 'overview') return view;
+    if (cmd === 'v2_plan_send') return pendingPlan;
+    if (cmd === 'confirm_send') {
+      return { ...sentResult(), txid: '', rebuilt: v2Payment('rebuilt-all', { truncated: true }) };
+    }
+    return common(cmd);
+  });
+
+  await navigate(page, 'send');
+  await page.locator('[data-source="v2"][aria-checked="true"]').waitFor();
+  await page.locator('#to').fill(addr('t'));
+  const max = page.getByRole('button', { name: 'All', exact: true });
+  await max.click();
+  await page.locator('#plan-payment').click();
+  await page.waitForFunction(() => window.__calls.some(([cmd, args]) => cmd === 'v2_plan_send' && args.amount === 'all'));
+  await max.click();
+  await page.locator('#amount:enabled').waitFor();
+  finishPlan(v2Payment('all', { truncated: true }));
+
+  const dialog = page.getByRole('dialog');
+  const warning = dialog.locator('[data-message="send.truncatedAll"]');
+  await warning.waitFor();
+  await dialog.locator('#confirm-plan').click();
+  await dialog.locator('[data-rebuilt="unsent"]').waitFor();
+  await warning.waitFor();
+});
+
 await test('scan queue shows live overview progress and retries on its own after backoff', async (browser) => {
   const view = structuredClone(overview);
   view.v2.templates['c0-pq2'] = v2Template();
@@ -486,6 +649,38 @@ await test('scan queue shows live overview progress and retries on its own after
   assert(scans.length === 3 && scans[2].join(',') === 'v2_scan,false', 'retries once when the backoff expires');
   await page.locator('#scan-more-v2').click();
   await page.waitForFunction(() => window.__calls.some(([cmd, args]) => cmd === 'v2_scan' && args.wider === true));
+});
+
+await test('Try now retries a failed wider version 2 scan without widening', async (browser) => {
+  const view = structuredClone(overview);
+  const scans = [];
+  let finishScan;
+  const pendingScan = new Promise((resolve) => {
+    finishScan = resolve;
+  });
+  const { page } = await open(browser, (cmd, args) => {
+    if (cmd === 'overview') return view;
+    if (cmd === 'v2_scan') {
+      scans.push(args.wider);
+      if (scans.length === 1) return pendingScan;
+      view.v2.blocked = null;
+      return { found: 0, templates: {} };
+    }
+    return common(cmd);
+  });
+
+  await page.locator('#scan-more-v2').click();
+  await page.waitForFunction(() => window.__calls.some(([cmd, args]) => cmd === 'v2_scan' && args.wider === true));
+  view.v2.blocked = 'scan_needed';
+  await navigate(page, 'receive');
+  await page.locator('#refresh-overview').click();
+  await page.locator('[data-message="v2.blocked_scan_needed"]').waitFor();
+  await navigate(page, 'overview');
+  finishScan({ __reject: { code: 'history_unavailable' } });
+
+  await page.locator('#retry-scan-v2').click();
+  await page.locator('#scan-more-v2').waitFor();
+  assert(JSON.stringify(scans) === '[true,false]', 'the manual scan widens and its retry does not');
 });
 
 await test('the M5 row only reports standing leaf state at or after its activation height', async (browser) => {

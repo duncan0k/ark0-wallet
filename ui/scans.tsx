@@ -99,7 +99,7 @@ export function useAddressScans(data: Overview | null, refresh: () => Promise<Ov
         if (previous[kind] !== job && previous[kind]?.retryAt === 0) return previous;
         return {
           ...previous,
-          [kind]: error || needsRetry ? { wider: error ? wider : false, error, failures, retryAt } : undefined,
+          [kind]: error || needsRetry ? { wider: false, error, failures, retryAt } : undefined,
         };
       });
       running.current = false;
