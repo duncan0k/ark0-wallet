@@ -2,7 +2,7 @@
 // fetched here and shared, refreshed every 30 seconds and after a send.
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { useCallback, useEffect, useErrorBoundary, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useErrorBoundary, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { core, type AppInfo, type Overview as OverviewData, type Settings as SettingsData, type Status } from './api';
 import { Brand, Button, Icon, ToastHost } from './components';
 import { brand, Logo } from './brand';
@@ -89,24 +89,32 @@ function Failed({ detail }: { detail: string }) {
 
 function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsData; legacy: boolean; onSettings: (s: SettingsData) => void; onStatus: (s: Status) => void }) {
   const [screen, setScreen] = useState<Screen>('overview');
-  const [data, setData] = useState<OverviewData | null>(null);
+  const [overview, setOverview] = useState<{ data: OverviewData; requestId: number } | null>(null);
+  const [hideAddressThrough, setHideAddressThrough] = useState(0);
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [loading, setLoading] = useState(false);
   const [version, setVersion] = useState(0);
   const lastTouch = useRef(0);
 
-  const appliedOverviews = useRef(0);
+  const data = overview?.data ?? null;
+  const active = useRef(true);
+  const overviewRequests = useRef(0);
   const inFlight = useRef<Promise<OverviewData | null> | null>(null);
+  useLayoutEffect(() => () => {
+    active.current = false;
+  }, []);
+
   const refresh = useCallback(async (fresh = false): Promise<OverviewData | null> => {
     if (inFlight.current) {
       if (!fresh) return inFlight.current;
       await inFlight.current;
       if (inFlight.current) return inFlight.current;
     }
+    if (!active.current) return null;
     setLoading(true);
+    const requestId = ++overviewRequests.current;
     const request = core.overview().then((answer) => {
-      appliedOverviews.current += 1;
-      setData(answer);
+      setOverview({ data: answer, requestId });
       return answer;
     }).catch(async (err) => {
       if ((err as { code?: string }).code === 'locked') onStatus(await core.status());
@@ -125,24 +133,10 @@ function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsDa
   };
 
   const issueAddress = async () => {
-    const before = appliedOverviews.current;
-    const answer = await core.v2NewAddress(false);
-    if (appliedOverviews.current !== before) {
-      void refresh(true);
-      return;
-    }
-    setData((latest) => {
-      if (!latest || latest.problem || (latest.v2.blocked && !latest.v2.current_address)) return latest;
-      return {
-        ...latest,
-        v2: {
-          ...latest.v2,
-          template: answer.template,
-          current_address: answer.address,
-          e4_blocked: latest.v2.template === answer.template ? latest.v2.e4_blocked : null,
-        },
-      };
-    });
+    await core.v2NewAddress(false);
+    if (!active.current) return;
+    setHideAddressThrough(overviewRequests.current);
+    await refresh(true);
   };
 
   useEffect(() => {
@@ -171,6 +165,9 @@ function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsDa
     onStatus(await core.status());
   };
 
+  const receivingData = overview && overview.requestId <= hideAddressThrough
+    ? { ...overview.data, v2: { ...overview.data.v2, current_address: null } }
+    : data;
   const chain = data?.chain;
   const title = m().nav[screen];
   return (
@@ -204,9 +201,9 @@ function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsDa
             <Button id="refresh-overview" kind="ghost" size="sm" icon="refresh" busy={loading} onClick={() => { refresh(); setVersion((v) => v + 1); }} title={m().common.refresh} />
           </div>
         </header>
-        {screen === 'overview' && <Overview data={data} legacy={legacy} loading={loading} onRetry={refresh} onMoved={refreshAfterChange} scans={scans} onActivity={() => setScreen('activity')} onSend={() => setScreen('send')} onReceive={() => setScreen('receive')} />}
+        {screen === 'overview' && <Overview data={receivingData} legacy={legacy} loading={loading} onRetry={refresh} onMoved={refreshAfterChange} scans={scans} onActivity={() => setScreen('activity')} onSend={() => setScreen('send')} onReceive={() => setScreen('receive')} />}
         {screen === 'send' && <Send data={data} info={info} onSent={() => { refreshAfterChange(); setVersion((v) => v + 1); }} onActivity={() => setScreen('activity')} />}
-        {screen === 'receive' && <Receive data={data} legacy={legacy} issueAddress={issueAddress} />}
+        {screen === 'receive' && <Receive data={receivingData} legacy={legacy} issueAddress={issueAddress} />}
         {screen === 'activity' && <Activity info={info} version={version} />}
         {screen === 'drill' && <Drill data={data} legacy={legacy} />}
         {screen === 'settings' && <Settings settings={settings} info={info} v2={data?.problem ? undefined : data?.v2} onV2Changed={refreshAfterE2Change} onSettings={onSettings} onRemoved={onStatus} />}

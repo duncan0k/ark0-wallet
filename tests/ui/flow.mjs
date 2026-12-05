@@ -258,6 +258,7 @@ await test('Receive uses the latest address answer, including a template switch 
     if (cmd === 'overview') return view;
     if (cmd === 'v2_new_address') {
       calls.push(args.e2pq2);
+      if (!args.e2pq2) view.v2.current_address = addr('n');
       return { index: 3, address: addr(args.e2pq2 ? 'u' : 'n'), template: args.e2pq2 ? 'e2-pq2' : 'c0-pq2' };
     }
     return common(cmd);
@@ -309,8 +310,13 @@ await test('a late receiving answer refreshes an overview that switched template
   const issue = new Promise((resolve) => {
     finishIssue = resolve;
   });
+  let finishOverview;
+  const freshOverview = new Promise((resolve) => {
+    finishOverview = resolve;
+  });
+  let overviewAnswer = view;
   const { page, calls } = await open(browser, (cmd) => {
-    if (cmd === 'overview') return view;
+    if (cmd === 'overview') return overviewAnswer;
     if (cmd === 'v2_new_address') return issue;
     return common(cmd);
   });
@@ -350,12 +356,109 @@ await test('a late receiving answer refreshes an overview that switched template
   }, lateAddress);
   const beforeRelease = (await calls()).length;
   view.v2.current_address = addr('r');
+  overviewAnswer = freshOverview;
   finishIssue({ index: 3, address: lateAddress, template: 'e4-hybrid3' });
 
+  await card.locator('[data-receiving-address]').waitFor({ state: 'detached' });
+  assert(await page.locator('#new-receiving[aria-busy="true"]').count() === 1, 'keeps issuing while the fresh overview is pending');
+  finishOverview(view);
   await readReceiving(page, 'current-receiving', addr('r'));
   assert((await calls()).slice(beforeRelease).includes('overview'), 'requests a fresh overview after the issuance answer');
   assert(await card.locator('[data-template="c0-pq2"]').count() === 1, 'shows the refreshed overview template');
   assert(!(await page.evaluate(() => window.__lateAddressSeen)), 'never renders the late address');
+});
+
+await test('an overview requested before issuance cannot restore the old receiving address', async (browser) => {
+  const view = structuredClone(overview);
+  const oldAddress = addr('a');
+  const newAddress = addr('n');
+  view.v2.current_address = oldAddress;
+  const oldView = structuredClone(view);
+  oldView.v2.e2pq2 = true;
+  let finishOldOverview;
+  const oldOverview = new Promise((resolve) => {
+    finishOldOverview = resolve;
+  });
+  let finishFreshOverview;
+  const freshOverview = new Promise((resolve) => {
+    finishFreshOverview = resolve;
+  });
+  let overviewAnswer = view;
+  const { page, calls } = await open(browser, (cmd) => {
+    if (cmd === 'overview') return overviewAnswer;
+    if (cmd === 'v2_new_address') {
+      overviewAnswer = freshOverview;
+      view.v2.current_address = newAddress;
+      return { index: 3, address: newAddress, template: 'c0-pq2' };
+    }
+    return common(cmd);
+  });
+
+  await navigate(page, 'receive');
+  await readReceiving(page, 'current-receiving', oldAddress);
+  const beforeRefresh = (await calls()).filter((cmd) => cmd === 'overview').length;
+  overviewAnswer = oldOverview;
+  await page.locator('#refresh-overview').click();
+  await page.waitForFunction((count) => window.__calls.filter(([cmd]) => cmd === 'overview').length > count, beforeRefresh);
+  await page.locator('#new-receiving').click();
+
+  const card = page.locator('#current-receiving');
+  await card.locator('[data-receiving-address]').waitFor({ state: 'detached' });
+  await page.evaluate((address) => {
+    const attr = 'data-receiving-address';
+    const selector = '[' + attr + '="' + address + '"]';
+    const matches = (node) => node instanceof Element && (node.matches(selector) || !!node.querySelector(selector));
+    window.__oldAddressSeen = !!document.querySelector(selector);
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.oldValue === address || matches(record.target) || Array.from(record.addedNodes).some(matches)) {
+          window.__oldAddressSeen = true;
+        }
+      }
+    });
+    observer.observe(document.body, {
+      subtree: true, childList: true, attributes: true, attributeOldValue: true, attributeFilter: [attr],
+    });
+  }, oldAddress);
+  finishOldOverview(oldView);
+  await page.locator('#new-e2').waitFor();
+  assert(await card.locator('[data-receiving-address]').count() === 0, 'applies the old overview without showing its address');
+
+  finishFreshOverview(view);
+  await readReceiving(page, 'current-receiving', newAddress);
+  assert(!(await page.evaluate(() => window.__oldAddressSeen)), 'never restores the old address after issuance');
+});
+
+await test('a failed follow-up overview leaves the receiving address hidden until refresh succeeds', async (browser) => {
+  const view = structuredClone(overview);
+  view.v2.current_address = addr('a');
+  const newAddress = addr('n');
+  let finishOverview;
+  const failedOverview = new Promise((resolve) => {
+    finishOverview = resolve;
+  });
+  let overviewAnswer = view;
+  const { page } = await open(browser, (cmd) => {
+    if (cmd === 'overview') return overviewAnswer;
+    if (cmd === 'v2_new_address') {
+      overviewAnswer = failedOverview;
+      view.v2.current_address = newAddress;
+      return { index: 3, address: newAddress, template: 'c0-pq2' };
+    }
+    return common(cmd);
+  });
+
+  await navigate(page, 'receive');
+  await readReceiving(page, 'current-receiving', addr('a'));
+  await page.locator('#new-receiving').click();
+  await page.locator('#refresh-overview[aria-busy="true"]').waitFor();
+  finishOverview({ __reject: { code: 'unreachable' } });
+  await page.locator('#new-receiving:enabled').waitFor();
+  assert(await page.locator('#current-receiving [data-receiving-address]').count() === 0, 'no address after the failed follow-up');
+
+  overviewAnswer = view;
+  await page.locator('#refresh-overview').click();
+  await readReceiving(page, 'current-receiving', newAddress);
 });
 
 await test('old addresses keep copy and review a move before confirming it', async (browser) => {
