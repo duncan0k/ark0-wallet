@@ -84,3 +84,99 @@ ARK0_PRIVNET_CONFIG=$PRIVNET_DIR/wallet-ab.json \
 
 The privnet build refuses to start without its file, with Ark-0's challenge in it, or under the release's app
 identifier: it keeps its files under `si.ark0.wallet.privnet`, never a release wallet's.
+
+## M5 network and page adapter
+
+The M4 invocation above and checks.py are unchanged. To create an M5 network, use the package's bin directory and a
+web tree with wallet dependencies already installed. No package name or package-specific patch is assumed.
+
+    export PRIVNET_M5=1 PRIVNET_H5=300
+    export PRIVNET_BIN=/path/to/m5/bin PRIVNET_SRC=/path/to/source
+    export PRIVNET_WEB_TREE=/path/to/web PRIVNET_DIR=/tmp/new-m5-network
+    python3 tools/privnet/privnet.py setup
+
+PRIVNET_H5 is restricted to 180 through 2000, inclusive. PRIVNET_UTIL optionally names the bitcoin-util executable
+in M5 mode only; its default is PRIVNET_BIN/bitcoin-util. M4 always uses PRIVNET_BIN/bitcoin-util. The package
+supplies bitcoind and bitcoin-cli. The source supplies contrib/signet/miner and test/functional/test_framework.
+A different package can be substituted through the environment; repeat setup on a new directory and the smoke
+run before using the release candidate.
+
+network.json records m5, mode, h5, v2_first_height (160), binary_sha256, the four named outputs and spend heights,
+and each site's prepared tree in sites. It also contains the block-signing private key: do not publish this file.
+Record the package name alongside its three recorded executable hashes in the external run evidence. The harness
+does not infer an archive name from bin/.
+
+Only n1 and n2 receive -signetstanding=H5@standing-0@standing-1, with exactly one outpoint per group. standing-0 is
+the first M3 output; standing-1 is the first lattice output. n3 has neither standing nor lattice rules. Block-key
+and post-quantum block-signature options are not used.
+
+Setup spends m3-drill after height 130 and lattice-drill after height 160, unless PRIVNET_LATTICE_DRILL=keep. Both
+standing outputs remain unspent. Setup stops at H5 - 10. M5 mining obtains a fresh funds address for each block,
+including blocks mined after invalidation; M4 keeps its fixed address. The heights, fixed five-second block-time
+steps, and signing/mining mechanism otherwise remain the same.
+
+    python3 tools/privnet/privnet.py tripwire standing-0
+
+This M5-only command spends a named output to funds, mines one block, waits for every node to share that tip, and
+prints JSON containing txid and height. It refuses unknown or already spent outputs. The node's UTXO view is
+authoritative after a reorganisation. Recorded harness spends are refreshed after mining and invalidation,
+including their new confirmation heights. The names are standing-0, standing-1, m3-drill, and lattice-drill. The
+old drill command retains its M4 behavior.
+
+### RPC gate
+
+Site A reads n1 through 127.0.0.1:18941. Sites B and C read their nodes directly. The separate control listener is
+127.0.0.1:18942. Both listeners are threaded and loopback-only. The gate forwards RPC request and response bytes,
+including authorization, and logs only a timestamp and method. It allows up to 30 seconds for the upstream
+exchange, including scanblocks.
+
+    python3 tools/privnet/privnet.py gate delay-next-broadcast
+    python3 tools/privnet/privnet.py gate lose-next-broadcast
+    python3 tools/privnet/privnet.py gate fail-state
+    python3 tools/privnet/privnet.py gate unfail-state
+    python3 tools/privnet/privnet.py gate status
+
+Delay forwards the next sendrawtransaction immediately and holds its answer until 15 seconds after receipt:
+RPC_TIMEOUT (10 seconds in the web server) plus five. Loss holds without forwarding and then closes. Each consumes
+exactly one broadcast. State failure returns HTTP 500 with a JSON-RPC error for getblockchaininfo until cleared.
+Commands on the RPC path remain ordinary forwarded requests. start and stop manage the gate together with the
+sites.
+
+### Preparing and restarting a site
+
+    python3 tools/privnet/privnet.py web-prepare TREE OUT
+    python3 tools/privnet/privnet.py site-restart A OUT
+
+TREE must support node build.mjs --test-network FILE --outdir DIR and have npm ci already done in wallet/. OUT must
+be new or empty and outside TREE. The command builds in a temporary directory, verifies the printed challenge
+SHA-256 and heights, copies TREE without wallet/node_modules, then replaces only static bundles emitted by that
+build, by name. Build output is printed. A failed preparation leaves .privnet-incomplete; discard that output or
+use a new empty output directory before trying again.
+
+Successful outputs contain .privnet-prepared.json with the network settings and bundle hashes. Restart validates
+those hashes before stopping the old server. It keeps the same origin, resets the server's per-visitor broadcast
+limit, and records the tree for subsequent start commands. Omitting OUT restarts the currently recorded tree. A
+fallback tree without the test-network build cannot be prepared or served through the M5 adapter.
+
+### Adapter and verification
+
+Set CHAIN_ADAPTER to the absolute path of tools/privnet/web-adapter.mjs in the web page run. open({tree}) attaches
+to the already running network in PRIVNET_DIR and accepts a prepared tree for this network only. It returns site
+A's origin, the recorded heights, and deployedLimits: false because the sites raise RATE_* and FRESH_STATE_*
+limits. Other server limits still apply.
+
+The module implements tip, pay, payInBlocks, mine, setTip, spendTripwire, delayNextBroadcast, loseNextBroadcast,
+failState, unfailState, restartServer, and close. pay accepts bigint satoshis. payInBlocks returns txids and a
+numeric tip height. Chain-changing methods wait for site A's cached state to match both the new height and hash.
+setTip invalidates height + 1 on every node when moving down and mines exactly the difference when moving up; it
+never reconsiders the invalidated branch. restoreTripwire is absent. close leaves the network running.
+Reorganizing below a tripwire spend restores its confirmed output, but the spend can return to the mempool and
+be mined again when the chain grows.
+PRIVNET_PYTHON optionally selects the Python executable (default python3). The optional run and request hooks are
+for fake-only tests.
+
+The tests require only Python's standard library and Node 22, with no node, miner, build, website, or external
+network:
+
+    python3 -B -m unittest discover -s tools/privnet -p 'test_*.py'
+    node --test tools/privnet/test_web_adapter.mjs

@@ -20,6 +20,9 @@ Environment: PRIVNET_BIN (the release's bin/), PRIVNET_SRC (Bitcoin Core v31.1 w
 series applied: contrib/signet/miner and test/functional/test_framework), PRIVNET_SITE (the site's web/
 directory), PRIVNET_DIR (a new, empty working directory).
 """
+import hashlib
+import shutil
+import tempfile
 import json
 import os
 import subprocess
@@ -31,6 +34,8 @@ BIN = os.environ.get("PRIVNET_BIN", "")
 SRC = os.environ.get("PRIVNET_SRC", "")
 SITE = os.environ.get("PRIVNET_SITE", "")
 DIR = os.environ.get("PRIVNET_DIR", "")
+UTIL = os.environ.get("PRIVNET_UTIL", os.path.join(BIN, "bitcoin-util"))
+GATE_RPC, GATE_CONTROL = 18941, 18942
 
 # Heights: everything active from the chain's start but the rules the checks are about, which come once the
 # tripwire outputs exist (coinbase outputs mature after 100 blocks).
@@ -74,6 +79,8 @@ def node_args(name, net):
                  f"-signetslhdsa128s={SLHDSA128S}"]
         if name != "n3":
             args.append(f"-signetlatticetripwire={H4T}@{','.join(net['lattice_tripwires'])}")
+    if net.get("m5") and net.get("rules") and name != "n3":
+        args.append(f"-signetstanding={net['h5']}@{net['outputs']['standing-0']['outpoint']}@{net['outputs']['standing-1']['outpoint']}")
     return args
 
 
@@ -127,18 +134,27 @@ def site_env(site, net):
                 # A private network asks far more often than a visitor: no per-visitor limits that matter.
                 "RATE_PER_SECOND": "1000", "RATE_BURST": "10000", "FRESH_STATE_PER_SECOND": "1000",
                 "FRESH_STATE_BURST": "10000"})
+    if net.get("m5"):
+        env["PYTHONPATH"] = net["sites"][site]
+        if site == "A":
+            env["ARK0_RPC_URL"] = f"http://127.0.0.1:{GATE_RPC}/"
     return env
 
 
-def start_sites(net):
+def start_sites(net, selected=None):
     for site, (_, port) in SITES.items():
+        if selected is not None and site != selected:
+            continue
+        tree = net.get("sites", {}).get(site, SITE) if net.get("m5") else SITE
         log = open(path(f"site-{site}.log"), "ab")
-        proc = subprocess.Popen([sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {SITE!r}); "
+        proc = subprocess.Popen([sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {tree!r}); "
                                  "from ark0web import wallet; wallet.main()"],
                                 env=site_env(site, net), stdout=log, stderr=log, cwd=DIR, start_new_session=True)
         with open(path(f"site-{site}.pid"), "w") as f:
             f.write(str(proc.pid))
     for site, (_, port) in SITES.items():
+        if selected is not None and site != selected:
+            continue
         for _ in range(100):
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5).read()
@@ -149,8 +165,10 @@ def start_sites(net):
             die(f"site {site} did not answer; see {path(f'site-{site}.log')}")
 
 
-def stop_sites():
+def stop_sites(selected=None):
     for site in SITES:
+        if selected is not None and site != selected:
+            continue
         pid_file = path(f"site-{site}.pid")
         if os.path.exists(pid_file):
             with open(pid_file) as f:
@@ -165,6 +183,9 @@ def stop_sites():
 def wait_synced(net, height):
     for _ in range(600):
         if all(cli(n, "getblockcount", net=net) == height for n in NODES):
+            if net.get("m5") and len({cli(n, "getbestblockhash", net=net) for n in NODES}) != 1:
+                time.sleep(0.1)
+                continue
             return
         time.sleep(0.1)
     die(f"the nodes did not reach {height}: " + ", ".join(f"{n} {cli(n, 'getblockcount', net=net)}" for n in NODES))
@@ -173,20 +194,28 @@ def wait_synced(net, height):
 def mine(count, net=None):
     net = net or network()
     miner = os.path.join(SRC, "contrib", "signet", "miner")
-    grind = f"{os.path.join(BIN, 'bitcoin-util')} grind"
+    grinder = UTIL if net.get("m5") else os.path.join(BIN, "bitcoin-util")
+    grind = f"{grinder} grind"
     command = " ".join(cli_args("n1", net, "signer"))
     height = cli("n1", "getblockcount", net=net)
     for _ in range(count):
         height += 1
+        address = cli("n1", "getnewaddress", wallet="funds", net=net) if net.get("m5") else net["coinbase_address"]
         subprocess.run([sys.executable, miner, f"--cli={command}", "--quiet", "generate", f"--grind-cmd={grind}",
-                        f"--address={net['coinbase_address']}", "--min-nbits", f"--set-block-time={net['time_base'] + height * STEP}"],
+                        f"--address={address}", "--min-nbits", f"--set-block-time={net['time_base'] + height * STEP}"],
                        check=True)
     wait_synced(net, height)
+    refresh_outputs(net)
     return height
 
 
 def setup():
-    if not all((BIN, SRC, SITE, DIR)):
+    m5 = os.environ.get("PRIVNET_M5") == "1"
+    h5 = m5_height() if m5 else None
+    web_tree = os.environ.get("PRIVNET_WEB_TREE", "")
+    if not all((BIN, SRC, web_tree if m5 else SITE, DIR)):
+        if m5:
+            die("set PRIVNET_BIN, PRIVNET_SRC, PRIVNET_DIR and PRIVNET_WEB_TREE")
         die("set PRIVNET_BIN, PRIVNET_SRC, PRIVNET_SITE and PRIVNET_DIR")
     if os.path.exists(path("network.json")):
         die(f"{DIR} has a network already")
@@ -203,6 +232,14 @@ def setup():
            "heights": {"p2mr": 1, "mldsa44": MLDSA44, "tripwire": TRIPWIRE, "slhdsa128s": SLHDSA128S,
                        "p2mr_lattice_tripwire": H4T}}
     save_network(net)
+    if m5:
+        net.update(m5=True, mode="m5", h5=h5, v2_first_height=H4T,
+                   binary_sha256={name: sha256_file(filename) for name, filename in
+                                  (("bitcoind", os.path.join(BIN, "bitcoind")),
+                                   ("bitcoin-cli", os.path.join(BIN, "bitcoin-cli")),
+                                   ("bitcoin-util", UTIL))})
+        net["heights"]["p2mr_standing"] = h5
+        save_network(net)
     # 1. The chain's start, without the rules that need the tripwire outputs.
     start_nodes(net)
     cli("n1", "-named", "createwallet", "wallet_name=signer", "blank=true", net=net)
@@ -226,6 +263,12 @@ def setup():
     net["tripwires"] = [f"{txid}:{v}" for v in vouts[:2]]
     net["lattice_tripwires"] = [f"{txid}:{v}" for v in vouts[2:]]
     net["drill"] = net["lattice_tripwires"][2]
+    if m5:
+        net["outputs"] = {name: {"outpoint": outpoint, "spent": False, "height": None}
+                          for name, outpoint in zip(
+                              ("standing-0", "standing-1", "m3-drill", "lattice-drill"),
+                              (net["tripwires"][0], net["lattice_tripwires"][0],
+                               net["tripwires"][1], net["lattice_tripwires"][2]))}
     mine(1, net)
     # 3. Every node with the rules (n3 without the lattice tripwire), from heights still ahead.
     stop_nodes(net)
@@ -237,6 +280,19 @@ def setup():
             if cli(n, "getconnectioncount", net=net) >= 1:
                 break
             time.sleep(0.2)
+    if m5:
+        mine(TRIPWIRE - cli("n1", "getblockcount", net=net), net)
+        tripwire("m3-drill")
+        net = network()
+        mine(H4T - cli("n1", "getblockcount", net=net), net)
+        if os.environ.get("PRIVNET_LATTICE_DRILL") != "keep":
+            tripwire("lattice-drill")
+            net = network()
+        mine(h5 - 10 - cli("n1", "getblockcount", net=net), net)
+        prepared = web_prepare(web_tree, path("site"), net)
+        net["sites"] = {site: prepared for site in SITES}
+        save_network(net)
+        start_gate(net)
     start_sites(net)
     write_wallet_configs(net)
     print(json.dumps({"height": cli("n1", "getblockcount", net=net), **{k: net[k] for k in ("challenge", "tripwires", "lattice_tripwires", "drill")}}, indent=2))
@@ -281,7 +337,193 @@ def on_every_node(method, height):
     for n in NODES:
         cli(n, method, block, net=net)
         out[n] = {"block": block, "tip": cli(n, "getblockcount", net=net)}
+    refresh_outputs(net)
     return out
+
+
+def refresh_outputs(net):
+    if not net.get("m5") or "outputs" not in net:
+        return
+    for output in net["outputs"].values():
+        if "txid" not in output:
+            continue
+        transaction = cli("n1", "getrawtransaction", output["txid"], 1, net=net, check=False)
+        confirmed = isinstance(transaction, dict) and transaction.get("confirmations", 0) > 0
+        output["spent"] = confirmed
+        output["height"] = (cli("n1", "getblockheader", transaction["blockhash"], net=net)["height"]
+                            if confirmed else None)
+    save_network(net)
+
+
+def m5_height():
+    try:
+        height = int(os.environ.get("PRIVNET_H5", "300"))
+    except ValueError:
+        die("PRIVNET_H5 must be an integer")
+    if height < 180 or height > 2000:
+        die("PRIVNET_H5 must be between 180 and 2000")
+    return height
+
+
+def sha256_file(filename):
+    digest = hashlib.sha256()
+    with open(filename, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def prepared_tree(tree, net):
+    tree = os.path.realpath(tree)
+    try:
+        with open(os.path.join(tree, ".privnet-prepared.json")) as stream:
+            marker = json.load(stream)
+        expected = {"signet_challenge": net["challenge"], "h5": net["h5"],
+                    "v2_first_height": net["v2_first_height"]}
+        if marker["network"] != expected or os.path.exists(os.path.join(tree, ".privnet-incomplete")):
+            raise ValueError("network mismatch or incomplete build")
+        for name, digest in marker["bundles"].items():
+            if os.path.basename(name) != name or sha256_file(os.path.join(tree, "ark0web", "static", name)) != digest:
+                raise ValueError("bundle mismatch")
+        if not marker["bundles"]:
+            raise ValueError("no bundles")
+    except (OSError, ValueError, KeyError) as error:
+        die(f"unprepared web tree {tree}: {error}")
+    return tree
+
+
+def web_prepare(tree, out, net=None):
+    net = net or network()
+    tree, out = os.path.realpath(tree), os.path.realpath(out)
+    if not net.get("m5"):
+        die("web-prepare requires M5")
+    if os.path.commonpath((tree, out)) in (tree, out):
+        die("TREE and OUT must not contain each other")
+    if os.path.exists(out) and (not os.path.isdir(out) or os.listdir(out)):
+        die("OUT must be new or empty")
+    os.makedirs(out, exist_ok=True)
+    incomplete = os.path.join(out, ".privnet-incomplete")
+    with open(incomplete, "w") as stream:
+        stream.write("Build incomplete\n")
+    config = {"signet_challenge": net["challenge"], "h5": net["h5"],
+              "v2_first_height": net["v2_first_height"]}
+    with tempfile.TemporaryDirectory(prefix="privnet-build-") as scratch:
+        config_file = os.path.join(scratch, "network.json")
+        bundles = os.path.join(scratch, "bundles")
+        os.mkdir(bundles)
+        with open(config_file, "w") as stream:
+            json.dump(config, stream)
+        result = subprocess.run(["node", "build.mjs", "--test-network", config_file, "--outdir", bundles],
+                                cwd=os.path.join(tree, "wallet"), capture_output=True, text=True)
+        print(result.stdout, end="", flush=True)
+        print(result.stderr, end="", file=sys.stderr, flush=True)
+        if result.returncode:
+            die("web build failed: " + result.stderr)
+        line = (f"Test network: SHA-256 {hashlib.sha256(bytes.fromhex(net['challenge'])).hexdigest()}, "
+                f"h5 {net['h5']}, v2_first_height {net['v2_first_height']}")
+        names = sorted(os.listdir(bundles))
+        if line not in result.stdout.splitlines() or not names:
+            die("build did not emit the test-network line and bundles")
+        for name in names:
+            if not name.endswith(".js") or not os.path.isfile(os.path.join(bundles, name)) or not os.path.isfile(os.path.join(tree, "ark0web", "static", name)):
+                die(f"unexpected build output: {name}")
+        def ignore(directory, entries):
+            return [name for name in entries if
+                    (directory == os.path.join(tree, "wallet") and name == "node_modules")
+                    or name in (".privnet-prepared.json", ".privnet-incomplete")]
+        shutil.copytree(tree, out, dirs_exist_ok=True, ignore=ignore)
+        for name in names:
+            shutil.copyfile(os.path.join(bundles, name), os.path.join(out, "ark0web", "static", name))
+        marker = {"network": config, "bundles": {name: sha256_file(os.path.join(bundles, name)) for name in names}}
+        with open(os.path.join(out, ".privnet-prepared.json"), "w") as stream:
+            json.dump(marker, stream, indent=2)
+    os.remove(incomplete)
+    return out
+
+
+def site_restart(site, tree=None):
+    net = network()
+    if site not in SITES:
+        die("unknown site")
+    if net.get("m5"):
+        tree = prepared_tree(tree or net["sites"][site], net)
+    elif tree is not None:
+        die("alternate trees require M5")
+    stop_sites(site)
+    import socket
+    for _ in range(100):
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", SITES[site][1])) != 0:
+                break
+        time.sleep(0.1)
+    else:
+        die("old site listener did not stop")
+    if net.get("m5"):
+        net["sites"][site] = tree
+        save_network(net)
+    start_sites(net, site)
+
+
+def tripwire(name):
+    net = network()
+    if not net.get("m5"):
+        die("tripwire requires M5")
+    if name not in net["outputs"]:
+        die("unknown tripwire")
+    output = net["outputs"][name]
+    txid, vout = output["outpoint"].split(":")
+    # The node is authoritative after reorganisation.
+    if cli("n1", "gettxout", txid, int(vout), net=net) is None:
+        die("tripwire already spent")
+    address = cli("n1", "getnewaddress", wallet="funds", net=net)
+    raw = cli("n1", "createrawtransaction", json.dumps([{"txid": txid, "vout": int(vout)}]),
+              json.dumps([{address: 0.0009}]), net=net)
+    signed = cli("n1", "signrawtransactionwithwallet", raw, wallet="drill", net=net)
+    if not signed["complete"]:
+        die("tripwire signing failed")
+    spend = cli("n1", "sendrawtransaction", signed["hex"], net=net)
+    height = mine(1, net)
+    output.update(spent=True, height=height, txid=spend)
+    save_network(net)
+    return {"txid": spend, "height": height}
+
+
+def gate(command):
+    if not network().get("m5"):
+        die("gate requires M5")
+    request = urllib.request.Request(f"http://127.0.0.1:{GATE_CONTROL}/",
+                                     data=command.encode("ascii"), method="POST")
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.load(response)
+
+
+def start_gate(net):
+    if not net.get("m5"):
+        return
+    log = open(path("gate.log"), "ab")
+    proc = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), "rpcgate.py"),
+                             str(GATE_RPC), str(GATE_CONTROL), str(NODES["n1"])],
+                            stdout=log, stderr=log, start_new_session=True)
+    with open(path("gate.pid"), "w") as stream:
+        stream.write(str(proc.pid))
+    for _ in range(100):
+        try:
+            gate("status")
+            return
+        except OSError:
+            time.sleep(0.1)
+    die("gate did not start")
+
+
+def stop_gate():
+    if os.path.exists(path("gate.pid")):
+        with open(path("gate.pid")) as stream:
+            pid = int(stream.read())
+        try:
+            os.kill(pid, 15)
+        except ProcessLookupError:
+            pass
+        os.remove(path("gate.pid"))
 
 
 def main():
@@ -293,10 +535,14 @@ def main():
     elif command == "start":
         net = network()
         start_nodes(net)
+        start_gate(net)
         start_sites(net)
     elif command == "stop":
         stop_sites()
-        stop_nodes(network())
+        net = network()
+        if net.get("m5"):
+            stop_gate()
+        stop_nodes(net)
     elif command == "mine":
         print(mine(int(args[0])))
     elif command == "pay":
@@ -308,6 +554,14 @@ def main():
     elif command == "cli":
         out = cli(args[0], *args[1:], wallet=os.environ.get("PRIVNET_WALLET"))
         print(json.dumps(out, indent=2) if not isinstance(out, str) else out)
+    elif command == "tripwire":
+        print(json.dumps(tripwire(args[0])))
+    elif command == "gate":
+        print(json.dumps(gate(args[0])))
+    elif command == "web-prepare":
+        web_prepare(args[0], args[1])
+    elif command == "site-restart":
+        site_restart(args[0], args[1] if len(args) > 1 else None)
     elif command == "info":
         print(json.dumps(network(), indent=2))
     else:
