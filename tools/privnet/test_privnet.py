@@ -431,8 +431,100 @@ class Harness(unittest.TestCase):
             for site, pid in zip("ABC", (100, 103, 102)):
                 self.assertEqual(Path(p.path(f"site-{site}.pid")).read_text(), str(pid))
 
+    def test_site_commands_require_privnet_dir(self):
+        for command in ("site-stop", "site-start"):
+            with self.subTest(command=command), patch.object(sys, "argv", ["privnet.py", command, "B"]), \
+                 patch.object(p, "DIR", ""), patch.object(p, "path") as path, \
+                 patch.object(p.os, "kill") as kill, patch.object(p.subprocess, "Popen") as popen:
+                with self.assertRaisesRegex(SystemExit, "set PRIVNET_DIR"):
+                    p.main()
+                path.assert_not_called()
+                kill.assert_not_called()
+                popen.assert_not_called()
+
+    def test_site_commands_require_a_network_file(self):
+        Path(p.path("network.json")).unlink()
+        Path(p.path("site-B.pid")).write_bytes(b"101")
+        Path(p.path("site-B.log")).write_bytes(b"old log")
+        Path(p.path("rpc-password")).write_bytes(b"old password")
+        for unrelated in (False, True):
+            if unrelated:
+                Path(p.path("network.json")).write_bytes(b"{}")
+            before = {f.name: f.read_bytes() for f in Path(p.DIR).iterdir()}
+            for command in ("site-stop", "site-start"):
+                with self.subTest(command=command, unrelated=unrelated), \
+                     patch.object(sys, "argv", ["privnet.py", command, "B"]), \
+                     patch.object(p.os, "kill") as kill, patch.object(p.subprocess, "Popen") as popen:
+                    with self.assertRaisesRegex(SystemExit, "does not have a privnet network.json"):
+                        p.main()
+                    kill.assert_not_called()
+                    popen.assert_not_called()
+                    self.assertEqual({f.name: f.read_bytes() for f in Path(p.DIR).iterdir()}, before)
+
+    def test_site_start_refuses_a_running_site(self):
+        net = dict(self.net, sites={site: "/prepared/" + site for site in "ABC"})
+        p.save_network(net)
+        Path(p.path("site-B.pid")).write_bytes(b"101")
+        before = {f.name: f.read_bytes() for f in Path(p.DIR).iterdir()}
+        with patch.object(sys, "argv", ["privnet.py", "site-start", "B"]), \
+             patch.object(p.os, "kill") as kill, patch.object(p.subprocess, "Popen") as popen, \
+             patch.object(p.urllib.request, "urlopen") as request:
+            with self.assertRaisesRegex(SystemExit, "site B is already running; stop it first"):
+                p.main()
+        kill.assert_called_once_with(101, 0)
+        popen.assert_not_called()
+        request.assert_not_called()
+        self.assertEqual({f.name: f.read_bytes() for f in Path(p.DIR).iterdir()}, before)
+
 
 class Checks(unittest.TestCase):
+    def test_m5_confirm_requires_the_planned_payment_output(self):
+        send = {"ok": {"txid": "payment", "result": {"kind": "sent", "txid": "payment"}}}
+        plan = {"send": 100_000}
+        for address, value, matches in (("destination", 0.001, True), ("other", 0.001, False),
+                                        ("destination", 0.002, False)):
+            tx = {"confirmations": 1, "vout": [{"scriptPubKey": {"address": address}, "value": value}]}
+            with self.subTest(address=address, value=value), patch.object(checks, "tip", return_value=300), \
+                 patch.object(checks, "mine", return_value=301), patch.object(checks, "cli", return_value=tx):
+                if matches:
+                    self.assertEqual(checks.m5_confirm({}, "send", send, "destination", plan), tx)
+                else:
+                    with self.assertRaisesRegex(ValueError, "must pay 100000 sats to destination"):
+                        checks.m5_confirm({}, "send", send, "destination", plan)
+
+    def test_check_leaves_refuses_an_unknown_template_with_a_null_signature(self):
+        known = {"template": checks.C0, "signature": checks.ML}
+        plan = {"inputs": 1, "v2": {"inputs": [known]}}
+        leaves = {checks.C0: checks.ML}
+        self.assertEqual(checks.check_leaves(plan, leaves), [known])
+        unknown = dict(known, template="unknown", signature=None)
+        rejected = {"inputs": 1, "v2": {"inputs": [unknown]}}
+        with self.assertRaisesRegex(ValueError, "unexpected input leaf"):
+            checks.check_leaves(rejected, leaves)
+
+    def test_check_leaves_refuses_the_wrong_leaf(self):
+        correct = {"template": checks.C0, "signature": checks.ML}
+        plan = {"inputs": 1, "v2": {"inputs": [correct]}}
+        leaves = {checks.C0: checks.ML}
+        self.assertEqual(checks.check_leaves(plan, leaves), [correct])
+        wrong = dict(correct, signature=checks.SLH)
+        rejected = {"inputs": 1, "v2": {"inputs": [wrong]}}
+        with self.assertRaisesRegex(ValueError, "unexpected input leaf"):
+            checks.check_leaves(rejected, leaves)
+
+    def test_checks_refuse_a_missing_input(self):
+        c0 = {"template": checks.C0, "signature": checks.ML}
+        e4 = {"template": checks.E4, "signature": "schnorr"}
+        plan = {"inputs": 2, "v2": {"inputs": [c0, e4]}}
+        leaves = {checks.C0: checks.ML, checks.E4: "schnorr"}
+        self.assertEqual(checks.check_leaves(plan, leaves), [c0, e4])
+        checks.require_input(plan, checks.E4, "schnorr")
+        short = dict(plan, v2={"inputs": [c0]})
+        with self.assertRaisesRegex(ValueError, "plan must list all its inputs"):
+            checks.check_leaves(short, leaves)
+        with self.assertRaisesRegex(ValueError, "expected an input of e4-hybrid3 through schnorr"):
+            checks.require_input(dict(short, inputs=1), checks.E4, "schnorr")
+
     def test_all_uses_the_networks_mode_and_order(self):
         for m5 in (False, True):
             called = []

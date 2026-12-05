@@ -445,7 +445,7 @@ def m5_mine_payments(facts, label, payments):
     m5_confirmed(facts, f"{label}-confirmations", [p["txid"] for p in payments])
 
 
-def m5_confirm(facts, label, send):
+def m5_confirm(facts, label, send, to, plan):
     result = send["ok"]
     txid = result["txid"]
     require(bool(txid) and result["result"]["kind"] == "sent" and result["result"]["txid"] == txid,
@@ -456,6 +456,8 @@ def m5_confirm(facts, label, send):
     m5_confirmed(facts, f"{label}-confirmations", [txid])
     tx = cli("n1", "getrawtransaction", txid, 1)
     facts[f"{label}-transaction"] = tx
+    require(any(o["scriptPubKey"].get("address") == to and round(o["value"] * 100_000_000) == plan["send"]
+                for o in tx["vout"]), f"{label}: the mined payment must pay {plan['send']} sats to {to}")
     return tx
 
 
@@ -477,7 +479,8 @@ def plan_inputs(plan):
 
 def check_leaves(plan, leaves):
     inputs = plan_inputs(plan)
-    require(all(i["signature"] == leaves.get(i["template"]) for i in inputs), "plan has an unexpected input leaf")
+    require(all(i["template"] in leaves and i["signature"] == leaves[i["template"]] for i in inputs),
+            "plan has an unexpected input leaf")
     return inputs
 
 
@@ -511,7 +514,8 @@ def m1(net, facts):
     m5_mine_payments(facts, "m1-funding", coins)
     for leaf in (ML, SLH):
         label = f"m1-{leaf}"
-        answer = m5_step(facts, label, "send", v2=True, to=node_address(), amount="0.001", only_slh=leaf == SLH)
+        to = node_address()
+        answer = m5_step(facts, label, "send", v2=True, to=to, amount="0.001", only_slh=leaf == SLH)
         plan = answer["plan"]
         inputs = check_leaves(plan, {C0: leaf})
         require(plan["send"] == 100_000 and plan["send"] < coins[0]["sats"]
@@ -520,7 +524,7 @@ def m1(net, facts):
         require(plan["v2"]["only_slh"] is (leaf == SLH), f"{label}: expected the requested only_slh setting")
         if leaf == ML:
             require(plan["v2"]["change_template"] == C0 and plan["change"] > 0, "m1 requires c0-pq2 change")
-        tx = m5_confirm(facts, label, answer["send"])
+        tx = m5_confirm(facts, label, answer["send"], to, plan)
         require(input_outpoints(tx) == {tx_outpoint(i["coin"]) for i in inputs},
                 f"{label}: the mined payment must spend the planned inputs")
     facts["m1-end"] = tip()
@@ -565,7 +569,8 @@ def m4(net, facts):
     """An e4-hybrid3 input takes Schnorr and its change carries H5 as nLockTime."""
     view = m5_overview(facts, "m4-overview", E4)
     c0_value = view["v2"]["templates"][C0]["spendable"]
-    answer = m5_step(facts, "m4-send", "send", v2=True, amount="0.006", to=node_address())
+    to = node_address()
+    answer = m5_step(facts, "m4-send", "send", v2=True, amount="0.006", to=to)
     plan = answer["plan"]
     funding = RESULTS["m2"]["m2-funding"][0]
     require(view["v2"]["complete"] and plan["send"] == 600_000 and plan["send"] > c0_value,
@@ -573,7 +578,7 @@ def m4(net, facts):
     check_leaves(plan, {C0: ML, E4: "schnorr"})
     require_input(plan, E4, "schnorr", funding)
     require(plan["v2"]["change_template"] == E4 and plan["change"] > 0, "m4 must create e4-hybrid3 change")
-    tx = m5_confirm(facts, "m4-send", answer["send"])
+    tx = m5_confirm(facts, "m4-send", answer["send"], to, plan)
     require(tx["locktime"] == net["h5"] and tx_outpoint(funding) in input_outpoints(tx),
             "the mined transaction must spend the e4-hybrid3 coin with nLockTime H5")
     require(any(o["scriptPubKey"].get("address") == plan["v2"]["change_address"] for o in tx["vout"]),
@@ -625,12 +630,10 @@ def m5_move(net, facts, label, kind, address, coins, template, leaf=None, **args
             f"{label}: expected to move all confirmed inputs to {template}")
     if leaf is not None:
         require(plan["signature"] == leaf, f"{label}: expected {leaf}")
-    tx = m5_confirm(facts, label, answer["send"])
+    tx = m5_confirm(facts, label, answer["send"], plan["to"], plan)
     require(input_outpoints(tx) == expected, f"{label}: the move did not spend exactly the source coins")
     if template == E4:
         require(tx["locktime"] == net["h5"], f"{label}: expected nLockTime H5")
-    require(any(o["scriptPubKey"].get("address") == plan["to"] for o in tx["vout"]),
-            f"{label}: the move did not pay its planned address")
 
 
 def m6(net, facts):
@@ -688,6 +691,15 @@ def old_coins(facts, label, view):
 
 def m7(net, facts):
     """Recovery finds the same coins, and a timed version 2 payment confirms."""
+    view = m5_overview(facts, "m7-funding-overview", E4)
+    accounts = {a["kind"]: a["address"] for a in view["accounts"]}
+    kinds = ("schnorr", ML, "mixed")
+    pq2_address = m5_step(facts, "m7-pq2-address", "address")["address"]["ok"]["address"]
+    payments = []
+    for kind in (*kinds, "pq2"):
+        address = pq2_address if kind == "pq2" else accounts[kind]
+        payments.extend(m5_fund(facts, f"m7-fund-{kind}", address, "0.003"))
+    m5_mine_payments(facts, "m7-funding", payments)
     restored = {"wallet": "wallet-restored", "restore": True}
     scan_finished(m5_step(facts, "m7-v2-scan", "v2_scan", **restored))
     scan_finished(m5_step(facts, "m7-pq2-scan", "scan", **restored))
@@ -696,13 +708,18 @@ def m7(net, facts):
     a, b = v2_coins(recovered), v2_coins(created)
     require(recovered["v2"]["complete"] and created["v2"]["complete"] and set(a) == {C0, E2, E4}
             and a == b and bool(b[E4]), "the two complete version 2 coin inventories must match")
-    require(old_coins(facts, "m7-restored-fixed", recovered) == old_coins(facts, "m7-created-fixed", created),
+    fixed, pq2 = old_coins(facts, "m7-created-fixed", created)
+    require(all(fixed[kind][1] for kind in kinds) and pq2, "each old account must have confirmed coins")
+    require(old_coins(facts, "m7-restored-fixed", recovered) == (fixed, pq2),
             "the two old account inventories must match")
-    answer = m5_step(facts, "m7-timed-send", "timed_send", v2=True, amount="0.0005", to=node_address())
+    to = node_address()
+    answer = m5_step(facts, "m7-timed-send", "timed_send", v2=True, amount="0.0005", to=to)
+    require("ok" in answer["overview"] and answer["overview"]["ok"]["problem"] is None,
+            "the timed refresh must return an overview without a problem")
     require(all(answer[key] >= 0 for key in ("refresh_seconds", "plan_seconds", "confirm_seconds"))
             and answer["plan"]["send"] == 50_000, "expected the version 2 payment and all three timings")
     plan_inputs(answer["plan"])
-    m5_confirm(facts, "m7-timed-send", answer["send"])
+    m5_confirm(facts, "m7-timed-send", answer["send"], to, answer["plan"])
 
 
 def standing_states(net, facts, label, ec_disabled, mldsa_disabled):
@@ -786,7 +803,7 @@ def standing_fallback(net, facts, label, wire, first_leaf, next_leaf):
             f"{label}: the rebuild must keep the same coins")
     require(rebuilt["v2"]["fallback_size"] <= 100_000 and rebuilt["size"] <= 100_000,
             f"{label}: the rebuild must fit the size limit")
-    tx = m5_confirm(facts, f"{label}-rebuilt", answer["rebuilt_send"])
+    tx = m5_confirm(facts, f"{label}-rebuilt", answer["rebuilt_send"], to, rebuilt)
     require(input_outpoints(tx) == set(chosen), f"{label}: the confirmed rebuild must spend those same coins")
     absent = {n: cli(n, "getrawtransaction", original["txid"], 1, check=False) for n in PAIRED_NODES}
     facts[f"{label}-original-after-rebuild"] = absent
@@ -808,29 +825,40 @@ def m9(net, facts):
     address = m5_address(facts, "m9-ac-address", C0, config="wallet-ac.json")
     coins = m5_fund(facts, "m9-c0-funding", address, "0.003")
     m5_mine_payments(facts, "m9-c0-funding", coins)
-    answer = m5_step(facts, "m9-c0-send", "send", v2=True, amount="all", to=node_address())
+    to = node_address()
+    answer = m5_step(facts, "m9-c0-send", "send", v2=True, amount="all", to=to)
     check_leaves(answer["plan"], {C0: ML, E4: SLH})
     require_input(answer["plan"], E4, SLH)
     require_input(answer["plan"], C0, ML, coins[0])
-    tx = m5_confirm(facts, "m9-c0-send", answer["send"])
+    tx = m5_confirm(facts, "m9-c0-send", answer["send"], to, answer["plan"])
     require(tx_outpoint(coins[0]) in input_outpoints(tx), "the mined spend must include the c0-pq2 coin")
 
 
 def m10(net, facts):
     """Opting in requires a scan, issues e2-pq2 and spends it through SLH-DSA."""
     require("ok" in m5_step(facts, "m10-enable", "v2_e2pq2", enabled=True), "could not enable e2-pq2")
+    passed = False
     try:
         address = m5_address(facts, "m10-address", E2, e2pq2=True)
         require("ok" in (facts["m10-address"]["scan"] or {}), "e2-pq2 issuance must follow a scan")
         coins = m5_fund(facts, "m10-funding", address, "0.003")
         m5_mine_payments(facts, "m10-funding", coins)
-        answer = m5_step(facts, "m10-send", "send", v2=True, amount="all", to=node_address())
+        to = node_address()
+        answer = m5_step(facts, "m10-send", "send", v2=True, amount="all", to=to)
         check_leaves(answer["plan"], {C0: ML, E2: SLH, E4: SLH})
         require_input(answer["plan"], E2, SLH, coins[0])
-        tx = m5_confirm(facts, "m10-send", answer["send"])
+        tx = m5_confirm(facts, "m10-send", answer["send"], to, answer["plan"])
         require(tx_outpoint(coins[0]) in input_outpoints(tx), "the mined spend must include the e2-pq2 coin")
+        passed = True
     finally:
-        require("ok" in m5_step(facts, "m10-disable", "v2_e2pq2", enabled=False), "could not disable e2-pq2")
+        try:
+            require("ok" in m5_step(facts, "m10-disable", "v2_e2pq2", enabled=False), "could not disable e2-pq2")
+        except (Exception, SystemExit) as error:
+            if passed:
+                raise
+            facts["m10-disable-error"] = str(error) or type(error).__name__
+    view = m5_overview(facts, "m10-disabled-overview")
+    require(view["v2"]["e2pq2"] is False, "e2-pq2 must stay disabled after reopening the wallet")
 
 
 def m11(net, facts):
@@ -848,12 +876,10 @@ def m11(net, facts):
     plan = answer["plan"]
     require(plan["from"] == "slh1" and plan["signature"] == SLH and plan["send"] == 100_000 and plan["to"] == to,
             "expected a fixed SLH1 payment to the node")
-    tx = m5_confirm(facts, "m11-send", answer["send"])
+    tx = m5_confirm(facts, "m11-send", answer["send"], to, plan)
     spent = input_outpoints(tx)
     original = {tx_outpoint(c) for c in coins}
     require(bool(spent) and spent <= original, "fixed payment must spend coins of the funded SLH1 address")
-    require(any(o["scriptPubKey"].get("address") == to and round(o["value"] * 100_000_000) == 100_000
-                for o in tx["vout"]), "the mined fixed payment must pay the node")
     rest = [c for c in coins if tx_outpoint(c) not in spent]
     rest.extend({"txid": tx["txid"], "vout": o["n"]} for o in tx["vout"] if o["scriptPubKey"].get("address") == address)
     require(bool(rest), "there must be SLH1 coins left to move")

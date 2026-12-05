@@ -144,16 +144,26 @@ def site_env(site, net):
     return env
 
 
-def start_sites(net, selected=None):
+def start_sites(net, selected=None, *, require_stopped=False):
     for site, (_, port) in SITES.items():
         if selected is not None and site != selected:
             continue
+        pid_file = path(f"site-{site}.pid")
+        if require_stopped:
+            try:
+                with open(pid_file) as f:
+                    pid = int(f.read())
+                os.kill(pid, 0)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+            else:
+                die(f"site {site} is already running; stop it first")
         tree = net.get("sites", {}).get(site, SITE) if net.get("m5") else SITE
         log = open(path(f"site-{site}.log"), "ab")
         proc = subprocess.Popen([sys.executable, "-I", "-c", f"import sys; sys.path.insert(0, {tree!r}); "
                                  "from ark0web import wallet; wallet.main()"],
                                 env=site_env(site, net), stdout=log, stderr=log, cwd=DIR, start_new_session=True)
-        with open(path(f"site-{site}.pid"), "w") as f:
+        with open(pid_file, "w") as f:
             f.write(str(proc.pid))
     for site, (_, port) in SITES.items():
         if selected is not None and site != selected:
@@ -580,10 +590,19 @@ def main():
     elif command in ("site-stop", "site-start"):
         if len(args) != 1 or args[0] not in SITES:
             die(f"{command} needs site A, B or C")
+        if not DIR:
+            die("set PRIVNET_DIR")
+        try:
+            net = network()
+        except (OSError, ValueError):
+            die(f"{DIR} does not have a privnet network.json")
+        if (not isinstance(net, dict) or not isinstance(net.get("challenge"), str) or not net["challenge"]
+                or type(net.get("time_base")) is not int or not isinstance(net.get("rules"), bool)):
+            die(f"{DIR} does not have a privnet network.json")
         if command == "site-stop":
             stop_sites(args[0])
         else:
-            start_sites(network(), args[0])
+            start_sites(net, args[0], require_stopped=True)
     elif command == "site-restart":
         site_restart(args[0], args[1] if len(args) > 1 else None)
     elif command == "info":

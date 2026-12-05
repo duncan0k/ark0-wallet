@@ -170,9 +170,11 @@ fn step(state: &AppState, name: &str, args: &Value) -> Value {
         }
         // A plan, confirmed at once.
         "send" => confirm_plan(state, plan(state, args)),
-        // A spend through the ML-DSA-44 leaf, signed and held right before it is recorded and sent, until the
-        // harness has spent the drill tripwire (ARK0_PRIVNET_SIGNAL: "<dir>", with held-ready and held-go in it);
-        // then sent as the wallet sends it, and the plan the wallet offers after it, confirmed.
+        // Without v2, hold the M4 spend through the ML-DSA-44 leaf until the harness spends the drill tripwire.
+        // With v2, hold a version 2 spend through the leaves chosen by its plan until the harness spends a
+        // standing tripwire, and write a separately signed probe copy for both nodes to check.
+        // The spend is signed and held before it is recorded and sent (ARK0_PRIVNET_SIGNAL: "<dir>", with
+        // held-ready and held-go in it), then sent as the wallet sends it. Confirm the rebuild it offers.
         "held" => {
             let view = match plan(state, args) {
                 Ok(v) => v,
@@ -194,7 +196,14 @@ fn step(state: &AppState, name: &str, args: &Value) -> Value {
             };
             *guard(&state.before_commit) = Some(Box::new(move |state: &AppState| {
                 if let Some(probe) = &probe {
-                    std::fs::write(state.dir.join("held-probe.json"), probe.as_bytes()).expect("the wallet directory");
+                    use std::io::Write;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(state.dir.join("held-probe.json"))
+                        .expect("create held-probe.json in the wallet directory")
+                        .write_all(probe.as_bytes())
+                        .expect("write held-probe.json");
                 }
                 std::fs::write(signal.join("held-ready"), b"signed\n").expect("the signal directory");
                 let started = Instant::now();
@@ -248,7 +257,7 @@ fn step(state: &AppState, name: &str, args: &Value) -> Value {
             let confirming = Instant::now();
             let sent = confirm(state, &id);
             json!({"refresh_seconds": refreshed, "plan_seconds": plan_seconds, "confirm_seconds": confirming.elapsed().as_secs_f64(),
-                   "plan": view, "send": sent})
+                   "overview": overview, "plan": view, "send": sent})
         }
         other => json!({"error": format!("no step {other}")}),
     }

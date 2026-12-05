@@ -212,6 +212,8 @@ fallback tree without the test-network build cannot be prepared or served throug
 Set CHAIN_ADAPTER to the absolute path of tools/privnet/web-adapter.mjs in the web page run. open({tree}) attaches
 to the already running network in PRIVNET_DIR and accepts a prepared tree for this network only. It returns site
 A's origin, the recorded heights, and `deployedLimits` from `network.json` (false when absent).
+The adapter reports that setting and keeps polling every 100 ms for up to 30 seconds, so a page run with
+deployed limits can ask site A more often than a visitor may, while the desktop checks run outside the adapter.
 
 The module implements tip, pay, payInBlocks, mine, setTip, spendTripwire, delayNextBroadcast, loseNextBroadcast,
 failState, unfailState, restartServer, and close. pay accepts bigint satoshis. payInBlocks returns txids and a
