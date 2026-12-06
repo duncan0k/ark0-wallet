@@ -461,6 +461,143 @@ await test('a failed follow-up overview leaves the receiving address hidden unti
   await readReceiving(page, 'current-receiving', newAddress);
 });
 
+await test('a refused new address hides the old address until a fresh overview and keeps the error', async (browser) => {
+  const view = structuredClone(overview);
+  const oldAddress = addr('h');
+  const newAddress = addr('c');
+  view.v2.template = 'e4-hybrid3';
+  view.v2.e4_blocked = null;
+  view.v2.current_address = oldAddress;
+  const oldView = structuredClone(view);
+  oldView.v2.e2pq2 = true;
+  const nextView = {
+    ...view, v2: { ...view.v2, template: 'c0-pq2', e4_blocked: 'one_source', blocked: 'gap_limit', current_address: newAddress },
+  };
+  let finishOldOverview;
+  const oldOverview = new Promise((resolve) => {
+    finishOldOverview = resolve;
+  });
+  let finishFreshOverview;
+  const freshOverview = new Promise((resolve) => {
+    finishFreshOverview = resolve;
+  });
+  let overviewAnswer = view;
+  const { page, calls } = await open(browser, (cmd, args) => {
+    if (cmd === 'overview') return overviewAnswer;
+    if (cmd === 'v2_new_address' && args.e2pq2 === false) {
+      overviewAnswer = freshOverview;
+      return { __reject: { code: 'v2_gap_limit' } };
+    }
+    return common(cmd);
+  });
+  // Disable polling so only the refusal can trigger the follow-up overview.
+  await page.addInitScript(() => {
+    const setInterval = window.setInterval.bind(window);
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay === 30_000 && typeof callback === 'function') return 0;
+      return setInterval(callback, delay, ...args);
+    };
+  });
+  await page.reload();
+
+  const card = page.locator('#current-receiving');
+  const address = card.locator('[data-receiving-address]');
+  const alert = page.locator('[role="alert"][data-error="v2_gap_limit"]');
+  await navigate(page, 'receive');
+  await readReceiving(page, 'current-receiving', oldAddress);
+  await card.locator('[data-template="e4-hybrid3"]').waitFor();
+  const beforeRefresh = (await calls()).filter((cmd) => cmd === 'overview').length;
+  overviewAnswer = oldOverview;
+  await page.locator('#refresh-overview').click();
+  await page.waitForFunction((count) => window.__calls.filter(([cmd]) => cmd === 'overview').length > count, beforeRefresh);
+  const beforeRefusal = (await calls()).length;
+  await page.locator('#new-receiving').click();
+
+  await alert.waitFor();
+  assert(await address.count() === 0, 'hides the e4 address as soon as issuance is refused');
+  await page.evaluate((oldAddress) => {
+    const attr = 'data-receiving-address';
+    const selector = '[' + attr + '="' + oldAddress + '"]';
+    const matches = (node) => node instanceof Element && (node.matches(selector) || !!node.querySelector(selector));
+    window.__oldAddressSeen = !!document.querySelector(selector);
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.oldValue === oldAddress || matches(record.target) || Array.from(record.addedNodes).some(matches)) {
+          window.__oldAddressSeen = true;
+        }
+      }
+    });
+    observer.observe(document.body, {
+      subtree: true, childList: true, attributes: true, attributeOldValue: true, attributeFilter: [attr],
+    });
+  }, oldAddress);
+  finishOldOverview(oldView);
+  await page.locator('#new-e2').waitFor();
+  await page.waitForFunction((count) => window.__calls.slice(count).some(([cmd]) => cmd === 'overview'), beforeRefusal);
+  await page.locator('#refresh-overview[aria-busy="true"]').waitFor();
+  assert(await address.count() === 0, 'applies the old overview without showing its address');
+  assert(await alert.isVisible(), 'shows the refusal while the fresh overview is pending');
+
+  finishFreshOverview(nextView);
+  await readReceiving(page, 'current-receiving', newAddress);
+  assert(await card.locator('[data-template="c0-pq2"]').count() === 1, 'shows the refreshed overview template');
+  assert(await alert.isVisible(), 'keeps the refusal after the fresh overview');
+  assert(!(await page.evaluate(() => window.__oldAddressSeen)), 'never restores the old e4 address after the refusal');
+});
+
+await test('after a refused new address, a failed follow-up overview leaves the receiving address hidden until refresh succeeds', async (browser) => {
+  const view = structuredClone(overview);
+  const oldAddress = addr('h');
+  const newAddress = addr('c');
+  view.v2.template = 'e4-hybrid3';
+  view.v2.e4_blocked = null;
+  view.v2.current_address = oldAddress;
+  const nextView = {
+    ...view, v2: { ...view.v2, template: 'c0-pq2', e4_blocked: 'one_source', blocked: 'gap_limit', current_address: newAddress },
+  };
+  let finishOverview;
+  const failedOverview = new Promise((resolve) => {
+    finishOverview = resolve;
+  });
+  let overviewAnswer = view;
+  const { page } = await open(browser, (cmd, args) => {
+    if (cmd === 'overview') return overviewAnswer;
+    if (cmd === 'v2_new_address' && args.e2pq2 === false) {
+      overviewAnswer = failedOverview;
+      return { __reject: { code: 'v2_gap_limit' } };
+    }
+    return common(cmd);
+  });
+  // Disable polling so only the refusal can trigger the follow-up overview.
+  await page.addInitScript(() => {
+    const setInterval = window.setInterval.bind(window);
+    window.setInterval = (callback, delay, ...args) => {
+      if (delay === 30_000 && typeof callback === 'function') return 0;
+      return setInterval(callback, delay, ...args);
+    };
+  });
+  await page.reload();
+
+  const card = page.locator('#current-receiving');
+  const alert = page.locator('[role="alert"][data-error="v2_gap_limit"]');
+  const refreshing = page.locator('#refresh-overview[aria-busy="true"]');
+  await navigate(page, 'receive');
+  await readReceiving(page, 'current-receiving', oldAddress);
+  await card.locator('[data-template="e4-hybrid3"]').waitFor();
+  await page.locator('#new-receiving').click();
+  await alert.waitFor();
+  assert(await card.locator('[data-receiving-address]').count() === 0, 'hides the e4 address as soon as issuance is refused');
+  await refreshing.waitFor();
+  finishOverview({ __reject: { code: 'unreachable' } });
+  await refreshing.waitFor({ state: 'detached' });
+  assert(await card.locator('[data-receiving-address]').count() === 0, 'no address after the failed follow-up');
+  assert(await alert.isVisible(), 'keeps the refusal after the failed follow-up');
+
+  overviewAnswer = nextView;
+  await page.locator('#refresh-overview').click();
+  await readReceiving(page, 'current-receiving', newAddress);
+});
+
 await test('old addresses keep copy and review a move before confirming it', async (browser) => {
   const view = structuredClone(overview);
   const old = view.accounts[1];

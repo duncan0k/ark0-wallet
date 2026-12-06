@@ -133,7 +133,15 @@ function Main({ settings, legacy, onSettings, onStatus }: { settings: SettingsDa
   };
 
   const issueAddress = async () => {
-    await core.v2NewAddress(false);
+    try {
+      await core.v2NewAddress(false);
+    } catch (err) {
+      if (active.current) {
+        setHideAddressThrough(overviewRequests.current);
+        refresh(true);
+      }
+      throw err;
+    }
     if (!active.current) return;
     setHideAddressThrough(overviewRequests.current);
     await refresh(true);
