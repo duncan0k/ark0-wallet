@@ -476,6 +476,47 @@ class Harness(unittest.TestCase):
         request.assert_not_called()
         self.assertEqual({f.name: f.read_bytes() for f in Path(p.DIR).iterdir()}, before)
 
+    def test_standing_fallback_reads_and_removes_the_selected_wallet_probe(self):
+        wallet = "wallet-m9"
+        probe = {"txid": "held", "hex": "probe-hex"}
+        created_probe = Path(p.path("wallet-created", "held-probe.json"))
+        created_probe.parent.mkdir()
+        created_probe.write_text("created wallet probe")
+        selected_probe = Path(p.path(wallet, "held-probe.json"))
+        selected_probe.parent.mkdir()
+        coin = {"txid": "funding", "vout": 0, "sats": 300_000}
+        held_input = {"template": checks.E4, "signature": "schnorr", "coin": coin}
+        plan = {"inputs": 1, "left": 1, "v2": {"inputs": [held_input], "fallback_size": 100_000}}
+        rebuilt = dict(plan, size=100_000, v2={"inputs": [dict(held_input, signature=checks.ML)],
+                                              "fallback_size": 100_000})
+        answer = {"plan": plan, "send": {"ok": {"txid": probe["txid"], "result": {"kind": "rejected"},
+                                               "rebuild_error": None, "rebuilt": rebuilt}}, "rebuilt_send": {}}
+
+        def wallet_step(name, label, *, wallet, signal=None, **args):
+            self.assertEqual(wallet, "wallet-m9")
+            if name == "v2_address":
+                return {"address": {"ok": {"address": "receiving", "template": checks.E4}}}
+            self.assertEqual(name, "held")
+            selected_probe.write_text(json.dumps(probe))
+            Path(signal, "held-ready").write_text("signed\n")
+            return answer
+
+        facts = {}
+        with patch.object(checks, "step", side_effect=wallet_step), \
+             patch.object(checks, "m5_fund", return_value=[coin]), patch.object(checks, "m5_mine_payments"), \
+             patch.object(checks, "node_address", return_value="destination"), \
+             patch.object(checks, "check_probe") as check_probe, patch.object(checks, "standing_states"), \
+             patch.object(checks, "tip", return_value=300), \
+             patch.object(p, "tripwire", return_value={"height": 301, "txid": "tripwire"}), \
+             patch.object(checks, "m5_confirmed"), patch.object(checks, "m5_tip"), \
+             patch.object(checks, "m5_confirm", return_value={"vin": [coin]}), \
+             patch.object(checks, "cli", return_value=(1, "", "")):
+            checks.standing_fallback(self.net, facts, "fallback", "standing-0", "schnorr", checks.ML, wallet=wallet)
+        check_probe.assert_any_call(facts, "fallback-accepted-before", probe, True)
+        check_probe.assert_any_call(facts, "fallback-refused-after", probe, False)
+        self.assertFalse(selected_probe.exists())
+        self.assertEqual(created_probe.read_text(), "created wallet probe")
+
 
 class Checks(unittest.TestCase):
     def test_m5_confirm_requires_the_planned_payment_output(self):
@@ -524,6 +565,24 @@ class Checks(unittest.TestCase):
             checks.check_leaves(short, leaves)
         with self.assertRaisesRegex(ValueError, "expected an input of e4-hybrid3 through schnorr"):
             checks.require_input(dict(short, inputs=1), checks.E4, "schnorr")
+
+    def test_m8_requires_exactly_coins_changed_after_the_rebuild(self):
+        planned_input = {"template": checks.E4, "signature": checks.ML}
+        plan = {"inputs": 1, "v2": {"inputs": [planned_input]}}
+        for answer in ({"error": "coins_changed"}, {"ok": plan}, {"error": "v2_scan_needed"},
+                       {"error": "coins_changed", "extra": True}):
+            facts = {}
+            with self.subTest(answer=answer), patch.object(checks, "standing_fallback") as fallback, \
+                 patch.object(checks, "node_address", return_value="destination"), \
+                 patch.object(checks, "step", return_value=answer) as step:
+                if answer == {"error": "coins_changed"}:
+                    checks.m8({}, facts)
+                else:
+                    with self.assertRaisesRegex(ValueError, "m8-later-plan: expected coins_changed"):
+                        checks.m8({}, facts)
+            fallback.assert_called_once_with({}, facts, "m8", "standing-0", "schnorr", checks.ML)
+            step.assert_called_once_with("plan", "m8-later-plan", v2=True, amount="all", to="destination")
+            self.assertEqual(facts["m8-later-plan"], answer)
 
     def test_all_uses_the_networks_mode_and_order(self):
         for m5 in (False, True):

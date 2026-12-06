@@ -750,8 +750,8 @@ def check_probe(facts, label, probe, allowed):
                 f"{label}: unexpected {node} verdict for held transaction")
 
 
-def standing_fallback(net, facts, label, wire, first_leaf, next_leaf):
-    address = m5_address(facts, f"{label}-address", E4)
+def standing_fallback(net, facts, label, wire, first_leaf, next_leaf, *, wallet="wallet-created"):
+    address = m5_address(facts, f"{label}-address", E4, wallet=wallet)
     coins = m5_fund(facts, f"{label}-funding", address, "0.003", 13)
     m5_mine_payments(facts, f"{label}-funding", coins)
     signal = path("signal")
@@ -762,7 +762,7 @@ def standing_fallback(net, facts, label, wire, first_leaf, next_leaf):
             os.remove(filename)
     to = node_address()
     with ThreadPoolExecutor(max_workers=1) as worker:
-        run = worker.submit(step, "held", f"{label}-held", signal=signal, v2=True, amount="all", to=to)
+        run = worker.submit(step, "held", f"{label}-held", wallet=wallet, signal=signal, v2=True, amount="all", to=to)
         try:
             for _ in range(3000):
                 if os.path.exists(ready) or run.done():
@@ -771,7 +771,7 @@ def standing_fallback(net, facts, label, wire, first_leaf, next_leaf):
             if run.done():
                 facts[f"{label}-held"] = run.result()
             require(os.path.exists(ready), f"{label}: the wallet did not hold a signed transaction")
-            probe_file = path("wallet-created", "held-probe.json")
+            probe_file = path(wallet, "held-probe.json")
             with open(probe_file) as f:
                 probe = json.load(f)
             os.remove(probe_file)
@@ -818,19 +818,25 @@ def standing_fallback(net, facts, label, wire, first_leaf, next_leaf):
 def m8(net, facts):
     """Spending standing-0 changes the e4-hybrid3 leaf from Schnorr to ML-DSA-44."""
     standing_fallback(net, facts, "m8", "standing-0", "schnorr", ML)
-    plan = m5_step(facts, "m8-later-plan", "plan", v2=True, amount="all", to=node_address())["ok"]
-    check_leaves(plan, {C0: ML, E4: ML})
-    require_input(plan, E4, ML)
+    # The refusal blocks later plans once its coins are gone: this network cannot prove the rebuild.
+    answer = m5_step(facts, "m8-later-plan", "plan", v2=True, amount="all", to=node_address())
+    require(answer == {"error": "coins_changed"}, "m8-later-plan: expected coins_changed after the unproven rebuild")
 
 
 def m9(net, facts):
     """Spending standing-1 forces the largest SLH-DSA rebuild and c0-pq2 still takes ML-DSA-44."""
-    standing_fallback(net, facts, "m9", "standing-1", ML, SLH)
-    address = m5_address(facts, "m9-ac-address", C0, config="wallet-ac.json")
+    # Restore the same words without m8's refusal, which this network cannot settle with a proof.
+    restored = {"wallet": "wallet-m9", "restore": True}
+    scan_finished(m5_step(facts, "m9-v2-scan", "v2_scan", **restored))
+    scan_finished(m5_step(facts, "m9-pq2-scan", "scan", **restored))
+    standing_fallback(net, facts, "m9", "standing-1", ML, SLH, wallet=restored["wallet"])
+    # The held refusal stays in wallet-m9 and this network cannot prove its rebuild.
+    wallet = "wallet-restored"
+    address = m5_address(facts, "m9-ac-address", C0, wallet=wallet, config="wallet-ac.json")
     coins = m5_fund(facts, "m9-c0-funding", address, "0.003")
     m5_mine_payments(facts, "m9-c0-funding", coins)
     to = node_address()
-    answer = m5_step(facts, "m9-c0-send", "send", v2=True, amount="all", to=to)
+    answer = m5_step(facts, "m9-c0-send", "send", wallet=wallet, v2=True, amount="all", to=to)
     check_leaves(answer["plan"], {C0: ML, E4: SLH})
     require_input(answer["plan"], E4, SLH)
     require_input(answer["plan"], C0, ML, coins[0])
@@ -840,15 +846,17 @@ def m9(net, facts):
 
 def m10(net, facts):
     """Opting in requires a scan, issues e2-pq2 and spends it through SLH-DSA."""
-    require("ok" in m5_step(facts, "m10-enable", "v2_e2pq2", enabled=True), "could not enable e2-pq2")
+    # Keep using m7's copy, which has no held refusal that needs a proof this network cannot supply.
+    wallet = "wallet-restored"
+    require("ok" in m5_step(facts, "m10-enable", "v2_e2pq2", wallet=wallet, enabled=True), "could not enable e2-pq2")
     passed = False
     try:
-        address = m5_address(facts, "m10-address", E2, e2pq2=True)
+        address = m5_address(facts, "m10-address", E2, wallet=wallet, e2pq2=True)
         require("ok" in (facts["m10-address"]["scan"] or {}), "e2-pq2 issuance must follow a scan")
         coins = m5_fund(facts, "m10-funding", address, "0.003")
         m5_mine_payments(facts, "m10-funding", coins)
         to = node_address()
-        answer = m5_step(facts, "m10-send", "send", v2=True, amount="all", to=to)
+        answer = m5_step(facts, "m10-send", "send", wallet=wallet, v2=True, amount="all", to=to)
         check_leaves(answer["plan"], {C0: ML, E2: SLH, E4: SLH})
         require_input(answer["plan"], E2, SLH, coins[0])
         tx = m5_confirm(facts, "m10-send", answer["send"], to, answer["plan"])
@@ -856,12 +864,12 @@ def m10(net, facts):
         passed = True
     finally:
         try:
-            require("ok" in m5_step(facts, "m10-disable", "v2_e2pq2", enabled=False), "could not disable e2-pq2")
+            require("ok" in m5_step(facts, "m10-disable", "v2_e2pq2", wallet=wallet, enabled=False), "could not disable e2-pq2")
         except (Exception, SystemExit) as error:
             if passed:
                 raise
             facts["m10-disable-error"] = str(error) or type(error).__name__
-    view = m5_overview(facts, "m10-disabled-overview")
+    view = m5_overview(facts, "m10-disabled-overview", wallet=wallet)
     require(view["v2"]["e2pq2"] is False, "e2-pq2 must stay disabled after reopening the wallet")
 
 

@@ -118,10 +118,12 @@ summary go to `$PRIVNET_DIR/evidence/`.
 - `m5` checks issuance and spending with site A stopped, its node state unavailable, and site C as the second source.
 - `m6` moves confirmed coins from the three fixed accounts and an old pq2 address to e4-hybrid3.
 - `m7` restores the words, compares coin inventories (recording the restored wallet's completeness for reference), and times recovery and a version 2 payment.
-- `m8` pulls standing-0 while a signed payment is held, checks refusal on both nodes, and confirms the ML-DSA-44 rebuild.
-- `m9` pulls standing-1, confirms the largest SLH-DSA rebuild, and spends a c0-pq2 input through ML-DSA-44.
-- `m10` enables e2-pq2, scans, issues and spends through SLH-DSA, then disables e2-pq2.
+- `m8` pulls standing-0 while a signed payment is held, checks refusal on both nodes, confirms the ML-DSA-44 rebuild, and requires the next version 2 plan to return `coins_changed`.
+- `m9` restores and scans a new copy of the wallet, pulls standing-1 during its held payment, and confirms the largest SLH-DSA rebuild, then uses m7's restored wallet to issue a c0-pq2 address and spend its coin through ML-DSA-44.
+- `m10` uses m7's restored wallet to enable e2-pq2, scan, issue an address, spend through SLH-DSA, and disable e2-pq2.
 - `m11` restores a backup code, issues a version 2 address, and pays and moves from its fixed SLH1 address.
+
+After m8, the checks that spend from the same words use other copies of the wallet because each held refusal stays in its own copy's payment records and the private network cannot prove the rebuild that spent its coins.
 
 For the held payments, both nodes check a separately signed copy of the same transaction before and after the
 tripwire. The wallet must report an actual broadcast refusal with the same txid before its rebuild can pass.
