@@ -4540,7 +4540,8 @@ async fn lookup_sent(sources: &Sources, txid: &str, flags: &mut Flags) -> Result
     let status = flags.take(sources.tx_status(txid).await)?;
     if let TxStatus::Confirmed { confirmations } = status {
         if confirmations >= REQUIRED_BLOCKS {
-            // A failed proof leaves a confirmed but unproven payment: the cover and warning rules still apply to it.
+            // A failed proof keeps the payment confirmed and unproven, so later plans warn and still
+            // cover it if a source lists one of its inputs as usable.
             let blocks = flags.take(sources.proof(txid).await).unwrap_or(0);
             return Ok(confirmed_status(confirmations, blocks));
         }
@@ -4901,10 +4902,11 @@ fn earlier_payments_for_send(
     e
 }
 
-/// With no usable conflict, only a proven payment can remove an earlier payment's requirement.
+/// Only unknown or refused payments from this account need a usable conflict or proven cover here.
+/// The wallet already shows confirmed payments as paid while their proofs are pending.
 fn earlier_conflicts_available(sent: &[Sent], account: &str, earlier: &Earlier) -> bool {
     let proven: HashSet<&str> = sent.iter().filter(|s| s.proven()).flat_map(|s| s.outpoints.iter().map(String::as_str)).collect();
-    sent.iter().filter(|s| (unclear(s) || refused(s)) && account_of(s) == account).all(|s| {
+    sent.iter().filter(|s| (s.status == "unknown" || refused(s)) && account_of(s) == account).all(|s| {
         earlier.replaces.contains(&s.txid) || s.outpoints.iter().any(|o| proven.contains(o.as_str()))
     })
 }
@@ -8092,6 +8094,8 @@ mod pq2_tests {
         broadcasts: Arc<Mutex<Vec<String>>>,
         /// /api/tx answers by txid; unknown otherwise.
         txs: Arc<Mutex<HashMap<String, Value>>>,
+        /// Proof answers by txid.
+        proofs: Arc<Mutex<HashMap<String, Value>>>,
         /// /api/history: the height from which each address has history (none: never used).
         history: Arc<Mutex<HashMap<String, u32>>>,
         /// /api/history answers this instead, when set: (HTTP status, body).
@@ -8349,7 +8353,10 @@ mod pq2_tests {
                 .collect();
             return response(200, &json!({"tip_height": tip, "tip_hash": "ab".repeat(32), "from": from, "to": covered, "addresses": entries}).to_string());
         }
-        if path.starts_with("/api/proof?") {
+        if let Some(txid) = path.strip_prefix("/api/proof?txid=") {
+            if let Some(proof) = guard(&net.proofs).get(txid) {
+                return response(200, &proof.to_string());
+            }
             return response(404, r#"{"error":"not_confirmed"}"#);
         }
         if path == "/api/broadcast" {
@@ -12926,6 +12933,147 @@ mod pq2_tests {
             store::save(&w.state.sent_path(), &vec![old, replacement]).unwrap();
             let next = plan_v2(&w, "all", false).unwrap();
             assert_eq!((next.replaces, next.inputs), (0, 1));
+        }
+
+        fn paid_record(txid: char, status: &str, from: &str, input: char) -> Sent {
+            Sent {
+                txid: txid.to_string().repeat(64),
+                created: 1,
+                from: from.into(),
+                to: "tb1z".into(),
+                send: 1_000,
+                fee: 100,
+                change: 0,
+                vsize: 1,
+                size: 1,
+                signature: "mldsa44".into(),
+                inputs: 1,
+                sign_ms: 1.0,
+                status: status.into(),
+                confirmations: 0,
+                proof_verified: false,
+                reason: String::new(),
+                outpoints: vec![format!("{}:0", input.to_string().repeat(64))],
+                doubted: false,
+                lookup_mark: 0,
+                address: String::new(),
+            }
+        }
+
+        fn confirm_with_mined_warning(w: &Wallet, plan: &SendPlan) -> String {
+            assert!(plan.went_out && plan.went_out_mined);
+            let before = guard(&w.net.broadcasts).len();
+            let result = block(send_plan(&w.state, &plan.id, Some("en"), |dialog| {
+                assert!(dialog.body().contains("an earlier payment is already in a block"));
+                std::future::ready(true)
+            })).unwrap();
+            assert!(matches!(result.result, BroadcastResult::Sent { .. }));
+            let broadcasts = guard(&w.net.broadcasts);
+            let [first, second] = &broadcasts[before..] else {
+                panic!("one transaction must be sent once to each source");
+            };
+            assert_eq!(first, second);
+            result.txid
+        }
+
+        #[test]
+        fn a_move_warns_and_sends_after_an_unproven_confirmation_in_its_account() {
+            let w = wallet("move-unproven", words(0x79), true, m5_state(H5 + MARGIN, false, false));
+            let fixed = w.state.templates().unwrap().0.address;
+            guard(&w.net.utxos).insert(fixed, vec![utxo('b', 0, 250_000, H5)]);
+            let old = paid_record('1', "mempool", "schnorr", 'a');
+            store::save(&w.state.sent_path(), &vec![old.clone()]).unwrap();
+            let confirmed = json!({"status": "confirmed", "confirmations": 3});
+            guard(&w.net.txs).insert(old.txid.clone(), confirmed.clone());
+
+            let plan = plan_move(&w, Kind::Schnorr, None).unwrap();
+            guard(&w.net.txs).remove(&old.txid);
+            let failure = block(send_plan(&w.state, &plan.id, Some("en"), |_| -> std::future::Ready<bool> {
+                panic!("an unknown payment without cover must stop the move before the dialog")
+            })).unwrap_err();
+            assert_eq!(failure.code, "earlier_unsettled");
+            assert!(guard(&w.net.broadcasts).is_empty());
+
+            guard(&w.net.txs).insert(old.txid, confirmed);
+            let plan = plan_move(&w, Kind::Schnorr, None).unwrap();
+            confirm_with_mined_warning(&w, &plan);
+        }
+
+        #[test]
+        fn v2_payments_and_moves_warn_and_send_after_a_proof_fails_before_activation() {
+            let w = wallet("v2-proof-before-activation", words(0x7a), true, m5_state(H5 + MARGIN, false, false));
+            let address = fund_v2(&w, C0Pq2, 'a', 190_000);
+            let first = plan_v2(&w, "all", false).unwrap();
+            let sent = confirm_v2(&w, &first).unwrap();
+            assert!(matches!(sent.result, BroadcastResult::Sent { .. }));
+            guard(&w.net.utxos).remove(&address);
+
+            let confirmations = REQUIRED_BLOCKS + 1;
+            let tip = crate::net::network().pqblock_height - 1;
+            let height = tip + 1 - confirmations;
+            let proof = json!({"txid": sent.txid, "height": height, "tip": tip, "blocks": []});
+            assert_eq!(
+                crate::proof::verify(&sent.txid, &proof),
+                Err(crate::proof::ProofError::BeforeActivation),
+            );
+            guard(&w.net.proofs).insert(sent.txid.clone(), proof);
+            guard(&w.net.txs).insert(sent.txid.clone(), json!({"status": "confirmed", "confirmations": confirmations}));
+
+            let snapshot = w.state.snapshot().unwrap();
+            let refreshed = block(refresh_payment_records(&w.state, &snapshot, &mut Flags::default())).unwrap();
+            assert_eq!(refreshed.len(), 1);
+            let old = &refreshed[0];
+            assert_eq!(old.txid, sent.txid);
+            assert_eq!(old.status, "confirmed");
+            assert_eq!(old.confirmations, REQUIRED_BLOCKS - 1);
+            assert!(old.doubted && !old.proof_verified && !old.proven());
+            let proof_request = format!("/api/proof?txid={}", sent.txid);
+            for peer in [false, true] {
+                assert!(guard(&w.net.requests).contains(&(peer, proof_request.clone())));
+            }
+
+            let second_address = fund_v2(&w, E4Hybrid3, 'b', 700_000);
+            let second = plan_v2(&w, "all", false).unwrap();
+            assert_eq!((second.inputs, second.replaces), (1, 0));
+            let second_txid = confirm_with_mined_warning(&w, &second);
+            guard(&w.net.txs).insert(second_txid, json!({"status": "mempool"}));
+            guard(&w.net.utxos).remove(&second_address);
+
+            let fixed = w.state.templates().unwrap().0.address;
+            guard(&w.net.utxos).insert(fixed, vec![utxo('c', 0, 250_000, H5)]);
+            let moved = plan_move(&w, Kind::Schnorr, None).unwrap();
+            confirm_with_mined_warning(&w, &moved);
+        }
+
+        #[test]
+        fn unknown_and_refused_payments_without_usable_inputs_need_proven_cover() {
+            let w = wallet("v2-and-move-proven-cover", words(0x7b), true, m5_state(H5 + MARGIN, false, false));
+            fund_v2(&w, C0Pq2, 'a', 190_000);
+            let fixed = w.state.templates().unwrap().0.address;
+            guard(&w.net.utxos).insert(fixed, vec![utxo('b', 0, 250_000, H5)]);
+            for status in ["unknown", "rejected", "failed"] {
+                let v2 = paid_record('1', status, V2_ACCOUNT, 'c');
+                let legacy = paid_record('2', status, "schnorr", 'd');
+                let records = vec![v2, legacy];
+                store::save(&w.state.sent_path(), &records).unwrap();
+                assert_eq!(plan_v2(&w, "all", false).unwrap_err().code, "coins_changed", "{status}");
+                assert_eq!(plan_move(&w, Kind::Schnorr, None).unwrap_err().code, "earlier_unsettled", "{status}");
+
+                for (txid, old) in [('3', &records[0]), ('4', &records[1])] {
+                    let cover = Sent {
+                        txid: txid.to_string().repeat(64),
+                        status: "confirmed".into(),
+                        confirmations: REQUIRED_BLOCKS,
+                        proof_verified: true,
+                        ..old.clone()
+                    };
+                    edit_sent(&w.state, |sent| sent.push(cover)).unwrap();
+                }
+                let v2 = plan_v2(&w, "all", false).unwrap();
+                assert_eq!((v2.inputs, v2.replaces), (1, 0), "{status}");
+                let moved = plan_move(&w, Kind::Schnorr, None).unwrap();
+                assert_eq!((moved.inputs, moved.replaces), (1, 0), "{status}");
+            }
         }
 
         #[test]
