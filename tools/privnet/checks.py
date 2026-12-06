@@ -689,6 +689,16 @@ def old_coins(facts, label, view):
     return fixed, pq2_coins
 
 
+def m7_restored_overview(facts, **restored):
+    # The first refresh empties recovered addresses that were used and are now empty.
+    # The next history check covers them again.
+    for read in range(1, 4):
+        view = m5_overview(facts, f"m7-restored-{read}", E4, **restored)
+        if view["v2"]["complete"] and view["pq2"] is not None and view["pq2"]["complete"]:
+            return view
+    raise ValueError("the restored overview stayed incomplete after three reads")
+
+
 def m7(net, facts):
     """Recovery finds the same coins, and a timed version 2 payment confirms."""
     view = m5_overview(facts, "m7-funding-overview", E4)
@@ -700,10 +710,14 @@ def m7(net, facts):
         address = pq2_address if kind == "pq2" else accounts[kind]
         payments.extend(m5_fund(facts, f"m7-fund-{kind}", address, "0.003"))
     m5_mine_payments(facts, "m7-funding", payments)
+    # Two more blocks put the last payment to an emptied address (m6's old pq2 address)
+    # below the history check's 6-block overlap.
+    facts["m7-restore-height"] = mine(2)
+    m5_tip(net, facts, "m7-restore-tip", facts["m7-restore-height"])
     restored = {"wallet": "wallet-restored", "restore": True}
     scan_finished(m5_step(facts, "m7-v2-scan", "v2_scan", **restored))
     scan_finished(m5_step(facts, "m7-pq2-scan", "scan", **restored))
-    recovered = m5_overview(facts, "m7-restored", E4, **restored)
+    recovered = m7_restored_overview(facts, **restored)
     created = m5_overview(facts, "m7-created", E4)
     a, b = v2_coins(recovered), v2_coins(created)
     require(recovered["v2"]["complete"] and created["v2"]["complete"] and set(a) == {C0, E2, E4}

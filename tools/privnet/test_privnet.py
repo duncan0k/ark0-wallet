@@ -478,6 +478,34 @@ class Harness(unittest.TestCase):
 
 
 class Checks(unittest.TestCase):
+    def test_m7_restored_overview_stops_at_the_first_complete_read(self):
+        incomplete = {"problem": None, "v2": {"template": checks.E4, "complete": False}, "pq2": {"complete": True}}
+        complete = dict(incomplete, v2={"template": checks.E4, "complete": True})
+        facts = {}
+        restored = {"wallet": "wallet-restored", "restore": True}
+        with patch.object(checks, "step", side_effect=[{"ok": incomplete}, {"ok": complete}]) as step:
+            self.assertIs(checks.m7_restored_overview(facts, **restored), complete)
+        self.assertEqual(step.call_count, 2)
+        step.assert_called_with("overview", "m7-restored-2", **restored)
+        self.assertEqual(facts, {"m7-restored-1": {"ok": incomplete}, "m7-restored-2": {"ok": complete}})
+
+    def test_m7_restored_overview_fails_after_three_incomplete_reads(self):
+        view = {"problem": None, "v2": {"template": checks.E4, "complete": False}, "pq2": {"complete": False}}
+        answer = {"ok": view}
+        facts = {}
+        with patch.object(checks, "step", return_value=answer) as step:
+            with self.assertRaisesRegex(ValueError, "^the restored overview stayed incomplete after three reads$"):
+                checks.m7_restored_overview(facts, wallet="wallet-restored", restore=True)
+        self.assertEqual(step.call_count, 3)
+        self.assertEqual(facts, {f"m7-restored-{read}": answer for read in range(1, 4)})
+
+    def test_m7_restored_overview_requires_complete_pq2(self):
+        incomplete = {"problem": None, "v2": {"template": checks.E4, "complete": True}, "pq2": {"complete": False}}
+        complete = dict(incomplete, pq2={"complete": True})
+        with patch.object(checks, "step", side_effect=[{"ok": incomplete}, {"ok": complete}]) as step:
+            self.assertIs(checks.m7_restored_overview({}, wallet="wallet-restored", restore=True), complete)
+        self.assertEqual(step.call_count, 2)
+
     def test_m5_confirm_requires_the_planned_payment_output(self):
         send = {"ok": {"txid": "payment", "result": {"kind": "sent", "txid": "payment"}}}
         plan = {"send": 100_000}

@@ -117,7 +117,7 @@ summary go to `$PRIVNET_DIR/evidence/`.
 - `m4` spends the e4-hybrid3 coin through Schnorr with e4-hybrid3 change and nLockTime H5.
 - `m5` checks issuance and spending with site A stopped, its node state unavailable, and site C as the second source.
 - `m6` moves confirmed coins from the three fixed accounts and an old pq2 address to e4-hybrid3.
-- `m7` restores the words, compares coin inventories, and times recovery and a version 2 payment.
+- `m7` mines two more blocks after funding, restores the words and times both recovery scans, reads the restored overview until both version 2 and pq2 are complete (at most three reads), compares coin inventories, and times a version 2 payment.
 - `m8` pulls standing-0 while a signed payment is held, checks refusal on both nodes, and confirms the ML-DSA-44 rebuild.
 - `m9` pulls standing-1, confirms the largest SLH-DSA rebuild, and spends a c0-pq2 input through ML-DSA-44.
 - `m10` enables e2-pq2, scans, issues and spends through SLH-DSA, then disables e2-pq2.
