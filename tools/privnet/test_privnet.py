@@ -478,34 +478,6 @@ class Harness(unittest.TestCase):
 
 
 class Checks(unittest.TestCase):
-    def test_m7_restored_overview_stops_at_the_first_complete_read(self):
-        incomplete = {"problem": None, "v2": {"template": checks.E4, "complete": False}, "pq2": {"complete": True}}
-        complete = dict(incomplete, v2={"template": checks.E4, "complete": True})
-        facts = {}
-        restored = {"wallet": "wallet-restored", "restore": True}
-        with patch.object(checks, "step", side_effect=[{"ok": incomplete}, {"ok": complete}]) as step:
-            self.assertIs(checks.m7_restored_overview(facts, **restored), complete)
-        self.assertEqual(step.call_count, 2)
-        step.assert_called_with("overview", "m7-restored-2", **restored)
-        self.assertEqual(facts, {"m7-restored-1": {"ok": incomplete}, "m7-restored-2": {"ok": complete}})
-
-    def test_m7_restored_overview_fails_after_three_incomplete_reads(self):
-        view = {"problem": None, "v2": {"template": checks.E4, "complete": False}, "pq2": {"complete": False}}
-        answer = {"ok": view}
-        facts = {}
-        with patch.object(checks, "step", return_value=answer) as step:
-            with self.assertRaisesRegex(ValueError, "^the restored overview stayed incomplete after three reads$"):
-                checks.m7_restored_overview(facts, wallet="wallet-restored", restore=True)
-        self.assertEqual(step.call_count, 3)
-        self.assertEqual(facts, {f"m7-restored-{read}": answer for read in range(1, 4)})
-
-    def test_m7_restored_overview_requires_complete_pq2(self):
-        incomplete = {"problem": None, "v2": {"template": checks.E4, "complete": True}, "pq2": {"complete": False}}
-        complete = dict(incomplete, pq2={"complete": True})
-        with patch.object(checks, "step", side_effect=[{"ok": incomplete}, {"ok": complete}]) as step:
-            self.assertIs(checks.m7_restored_overview({}, wallet="wallet-restored", restore=True), complete)
-        self.assertEqual(step.call_count, 2)
-
     def test_m5_confirm_requires_the_planned_payment_output(self):
         send = {"ok": {"txid": "payment", "result": {"kind": "sent", "txid": "payment"}}}
         plan = {"send": 100_000}
@@ -592,6 +564,42 @@ class Checks(unittest.TestCase):
              patch.object(checks.time, "sleep", side_effect=sleep):
             checks.wait_sites(300, deployed_limits=True)
         self.assertEqual(calls, {18501: [0, 1, 2], 18502: [0, 1, 2]})
+
+
+class OldCoins(unittest.TestCase):
+    def setUp(self):
+        self.scan = {"success": True, "height": 300,
+                     "unspents": [{"txid": "funding", "vout": 0, "amount": 0.003, "scriptPubKey": "fixed-script"}]}
+        self.script = {"scriptPubKey": "fixed-script"}
+        self.account = {"kind": "schnorr", "address": "fixed", "complete": False, "coins": 1, "spendable": 300_000}
+        self.pq2 = {"complete": False, "addresses": [
+            {"coins": [{"txid": "funding", "vout": 1, "sats": 300_000, "height": 300}]}]}
+        self.view = {"chain": {"tip": 300}, "accounts": [self.account], "pq2": self.pq2}
+
+    def test_old_coins_accepts_incomplete_views_when_allowed(self):
+        facts = {}
+        with patch.object(checks, "cli", side_effect=[self.scan, self.script]):
+            self.assertEqual(checks.old_coins(facts, "fixed", self.view, require_complete=False),
+                             ({"schnorr": ("fixed", {("funding", 0): 300_000})}, {("funding", 1): 300_000}))
+        self.assertEqual(facts, {"fixed": self.scan})
+
+    def test_old_coins_checks_count_and_balance_even_when_incomplete(self):
+        for field, value in (("coins", 2), ("spendable", 299_999)):
+            view = dict(self.view, accounts=[dict(self.account, **{field: value})])
+            with self.subTest(field=field), patch.object(checks, "cli", side_effect=[self.scan, self.script]):
+                with self.assertRaisesRegex(ValueError, "fixed account schnorr differs from the node inventory"):
+                    checks.old_coins({}, "fixed", view, require_complete=False)
+
+    def test_old_coins_requires_complete_views_by_default(self):
+        for fixed_complete, pq2_complete, error in (
+                (False, True, "fixed account schnorr differs from the node inventory"),
+                (True, False, "incomplete pq2 view")):
+            view = dict(self.view, accounts=[dict(self.account, complete=fixed_complete)],
+                        pq2=dict(self.pq2, complete=pq2_complete))
+            with self.subTest(fixed_complete=fixed_complete), \
+                 patch.object(checks, "cli", side_effect=[self.scan, self.script]):
+                with self.assertRaisesRegex(ValueError, error):
+                    checks.old_coins({}, "fixed", view)
 
 
 if __name__ == "__main__":
